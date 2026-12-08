@@ -80,8 +80,8 @@ var configKeys = [...]string{
 // LogFileMB 是单个日志文件的轮转大小
 const LogFileMB = 10
 
-// upstreamChannels 表示生成请求可启用的上游通道
-var upstreamChannels = []string{"playground", "build"}
+// upstreamChannels 表示生成请求可启用的上游通道（OMFG 本地策略禁用 build 通道）
+var upstreamChannels = []string{"playground"}
 
 // WAABackendCamoufox 表示由 Camoufox 页面承担 WAA 生命周期
 const WAABackendCamoufox = "camoufox"
@@ -523,6 +523,12 @@ func Load(path string) (Config, error) {
 			}
 		}
 	}
+	if slices.Contains(cfg.UpstreamChannels, "build") {
+		return Config{}, fmt.Errorf("UPSTREAM_CHANNELS 只能包含 playground（build 通道已禁用）")
+	}
+	if _, err := ParseModelChannels(cfg.ModelChannels); err != nil && strings.Contains(err.Error(), "build 通道已禁用") {
+		return Config{}, err
+	}
 	if _, ok := values["WAA_BACKEND"]; !ok {
 		if camoufoxOnlyAccounts(cfg.AuthStates) {
 			cfg.WAABackend = WAABackendCamoufox
@@ -894,8 +900,11 @@ func ParseModelChannels(value string) (map[string]string, error) {
 		index := strings.LastIndexByte(item, ':')
 		model := strings.TrimPrefix(strings.TrimSpace(item[:max(index, 0)]), "models/")
 		channel := strings.ToLower(strings.TrimSpace(item[index+1:]))
+		if index >= 0 && channel == "build" {
+			return nil, fmt.Errorf("MODEL_CHANNELS 只能指定 playground（build 通道已禁用），%q 不符合", item)
+		}
 		if index < 0 || model == "" || !slices.Contains(upstreamChannels, channel) {
-			return nil, fmt.Errorf("MODEL_CHANNELS 的每一项写成 模型 ID:playground 或 模型 ID:build，%q 不符合", item)
+			return nil, fmt.Errorf("MODEL_CHANNELS 的每一项写成 模型 ID:playground（build 通道已禁用），%q 不符合", item)
 		}
 		if _, exists := channels[model]; exists {
 			return nil, fmt.Errorf("MODEL_CHANNELS 中模型 %s 重复", model)
@@ -919,11 +928,11 @@ func parseUpstreamChannels(value string) []string {
 // validateUpstreamChannels 要求至少一个已知且不重复的上游通道
 func validateUpstreamChannels(channels []string) error {
 	if len(channels) == 0 {
-		return fmt.Errorf("UPSTREAM_CHANNELS 至少包含 playground 或 build")
+		return fmt.Errorf("UPSTREAM_CHANNELS 至少包含 playground（build 通道已禁用）")
 	}
 	for index, channel := range channels {
-		if !slices.Contains(upstreamChannels, channel) {
-			return fmt.Errorf("UPSTREAM_CHANNELS 只能包含 playground 与 build")
+		if channel == "build" || !slices.Contains(upstreamChannels, channel) {
+			return fmt.Errorf("UPSTREAM_CHANNELS 只能包含 playground（build 通道已禁用）")
 		}
 		if slices.Contains(channels[:index], channel) {
 			return fmt.Errorf("UPSTREAM_CHANNELS 通道 %s 重复", channel)

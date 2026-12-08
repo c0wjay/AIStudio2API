@@ -782,24 +782,25 @@ func validateGenerateEntry(request GenerateRequest, entry modelEntry) error {
 
 func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan Event, error) {
 	lease, leased := AccountLeaseFromContext(ctx)
-	build := leased && lease.Channel() == ChannelBuild
-	var entry modelEntry
-	var err error
-	if build {
-		entry, err = c.buildModelEntry(ctx, request, lease)
-	} else {
-		entry, err = c.modelEntry(ctx, request.AccountID, request.Model)
+	if leased && lease.Channel() == ChannelBuild {
+		return nil, fmt.Errorf("%w: build channel is disabled", ErrInvalidArgument)
 	}
+	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	if strings.HasSuffix(modelID, assistantModelSuffix) {
+		return nil, fmt.Errorf("%w: -build models are disabled", ErrInvalidArgument)
+	}
+	entry, err := c.modelEntry(ctx, request.AccountID, request.Model)
 	if err != nil {
 		return nil, err
 	}
-	channel := ChannelPlayground
-	if build {
-		channel = ChannelBuild
+	if entry.model.Capabilities["assistant_route"] {
+		return nil, fmt.Errorf("%w: -build assistant models are disabled", ErrInvalidArgument)
 	}
+	const build = false
+	channel := ChannelPlayground
 	interaction, task := interactionRoute(entry.model, entry.defaults, channel)
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
-	assistant := entry.model.Capabilities["assistant_route"]
+	const assistant = false
 	if chineseRewriteEligible(request, entry) {
 		request, err = applyChineseRewrite(request)
 		if err != nil {
