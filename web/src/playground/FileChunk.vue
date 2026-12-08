@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from '@/i18n'
+import { decodeUTF8Prefix, truncateCodePoints } from '@/text'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import { attachmentKind, attachmentName, attachmentURL, loadAttachmentBlob } from './attachment'
 import { base64Bytes } from './bytes'
@@ -34,23 +35,20 @@ onMounted(async () => {
   if (inline?.mimeType === 'application/pdf') {
     thumbnail.value = await pdfThumbnail(attachmentURL(props.part), 346).catch(() => '')
   } else if (inline?.mimeType.startsWith('text/')) {
+    let bytes: Uint8Array | undefined
     if (inline.mediaId) {
       const response = await fetch(attachmentURL(props.part), {
         headers: { Range: 'bytes=0-5999' },
       }).catch(() => undefined)
-      if (response?.ok) {
-        textPage.value = (await response.text()).replace(/\s+/g, ' ').slice(0, 5000)
-      }
+      if (response?.ok) bytes = new Uint8Array(await response.arrayBuffer())
     } else if (inline.data === '') {
       const blob = await loadAttachmentBlob(props.part).catch(() => undefined)
-      if (blob) {
-        textPage.value = (await blob.slice(0, 6000).text()).replace(/\s+/g, ' ').slice(0, 5000)
-      }
+      if (blob) bytes = new Uint8Array(await blob.slice(0, 6000).arrayBuffer())
     } else {
-      textPage.value = new TextDecoder()
-        .decode(base64Bytes(inline.data.slice(0, 8000)))
-        .replace(/\s+/g, ' ')
-        .slice(0, 5000)
+      bytes = base64Bytes(inline.data.slice(0, 8000))
+    }
+    if (bytes) {
+      textPage.value = truncateCodePoints(decodeUTF8Prefix(bytes).replace(/\s+/g, ' '), 5000)
     }
   }
 })

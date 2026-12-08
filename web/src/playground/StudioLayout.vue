@@ -4,16 +4,29 @@ void document.fonts.load('1em "Inter Tight Variable"').catch(() => [])
 </script>
 
 <script setup lang="ts">
-import '@fontsource-variable/inter'
 import '@fontsource-variable/inter-tight'
 import '@fontsource-variable/google-sans-code'
 import '@/playground/styles/tokens.css'
 import '@/hljs.css'
 import '@/playground/styles/base.css'
-import { onActivated, onDeactivated, provide, ref, shallowReactive, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  provide,
+  ref,
+  shallowReactive,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { RouterView, routeLocationKey, useRoute } from 'vue-router'
+import { useNoticeClamp } from '@/clamp'
 import { useConsole } from '@/console'
 import { useI18n } from '@/i18n'
+import AutoDismissRow from '@/components/AutoDismissRow.vue'
+import PageBoundary from '@/components/PageBoundary.vue'
+import UiDisclosure from '@/components/UiDisclosure.vue'
 import UiIcon from '@/playground/ui/UiIcon.vue'
 import CommandPalette, { type PaletteMode } from '@/playground/shell/CommandPalette.vue'
 import LeftNav from '@/playground/shell/LeftNav.vue'
@@ -26,7 +39,18 @@ import { useTabTitle } from '@/playground/tab-title'
 defineProps<{ adminUsername: string }>()
 const emit = defineEmits<{ logout: [] }>()
 const { t, logText } = useI18n()
-const { notice } = useConsole()
+const { notice, closeNotice } = useConsole()
+
+// noticeText 是按界面语言显示的提示正文，服务文案翻译表到达后随之更新
+const noticeText = computed(() => logText(notice.message))
+const noticeBody = useTemplateRef<HTMLElement>('noticeBody')
+// noticeOpen、noticeClamped、noticeClipped 管理提示正文的展开收起与三行超行判定
+const {
+  open: noticeOpen,
+  clamped: noticeClamped,
+  clipped: noticeClipped,
+  sync: updateNoticeClipped,
+} = useNoticeClamp(noticeBody, noticeText)
 
 // studioRoute 在管理端显示期间保留试用页及其子组件的路由
 const route = useRoute()
@@ -73,6 +97,7 @@ function onKeydown(event: KeyboardEvent): void {
 onActivated(() => {
   document.documentElement.classList.add('studio')
   window.addEventListener('keydown', onKeydown)
+  void nextTick(updateNoticeClipped)
 })
 
 onDeactivated(() => {
@@ -104,10 +129,23 @@ onDeactivated(() => {
       >
         <UiIcon name="menu" :size="20" />
       </button>
-      <RouterView
-        v-if="route.meta.studio || studioRoute.name === 'prompt' || studioRoute.name === 'saved'"
-        :route="studioRoute"
-      />
+      <PageBoundary v-slot="{ error: pageError }" :page="route.fullPath">
+        <div v-if="pageError" class="page-error" role="alert">
+          <UiIcon name="error" :size="20" class="icon" />
+          <div class="page-error-text">
+            <p>{{ t('app.panelCrashed') }}</p>
+            <p v-tooltip.overflow="pageError.message" class="page-error-detail">
+              {{ pageError.message }}
+            </p>
+          </div>
+        </div>
+        <RouterView
+          v-else-if="
+            route.meta.studio || studioRoute.name === 'prompt' || studioRoute.name === 'saved'
+          "
+          :route="studioRoute"
+        />
+      </PageBoundary>
     </main>
 
     <CommandPalette v-model:open="paletteOpen" v-model:mode="paletteMode" />
@@ -116,21 +154,35 @@ onDeactivated(() => {
 
     <div class="notice-stack">
       <Transition name="studio-notice">
-        <div v-if="notice.message" role="status" class="callout" :class="`${notice.tone}-callout`">
+        <AutoDismissRow
+          v-if="notice.message"
+          tag="div"
+          :active="notice.tone === 'success'"
+          :duration="3200"
+          :bar="false"
+          :reset-key="notice.id"
+          role="status"
+          class="callout"
+          :class="`${notice.tone}-callout`"
+          @dismiss="closeNotice(notice.id)"
+        >
           <div class="main-content">
             <UiIcon :name="notice.tone === 'error' ? 'error' : 'check'" :size="20" class="icon" />
-            <div class="message">{{ logText(notice.message) }}</div>
+            <UiDisclosure v-if="noticeClipped" v-model="noticeOpen" class="notice-disclosure" />
+            <div ref="noticeBody" class="message" :class="noticeClamped ? 'clamped' : 'expanded'">
+              {{ noticeText }}
+            </div>
           </div>
           <button
             type="button"
             ms-button
             class="dismiss-button ms-button-borderless ms-button-icon"
             :aria-label="t('common.close')"
-            @click="notice.message = ''"
+            @click="closeNotice()"
           >
             <UiIcon name="close" :size="20" />
           </button>
-        </div>
+        </AutoDismissRow>
       </Transition>
     </div>
   </div>
@@ -166,6 +218,38 @@ onDeactivated(() => {
   --ms-header-padding-left: 56px;
 }
 
+/* page-error 在页面出错时代替页面内容，宽度固定、明细单行省略 */
+.page-error {
+  display: flex;
+  align-items: flex-start;
+  width: min(560px, calc(100% - 32px));
+  margin: 96px auto 0;
+  padding: 16px;
+  border: 1px solid var(--color-v3-outline);
+  border-radius: 6px;
+  background: var(--color-v3-surface-container);
+  color: var(--color-v3-text);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.page-error .icon {
+  flex: none;
+  color: var(--color-v3-accent-3);
+}
+
+.page-error-text {
+  min-width: 0;
+}
+
+.page-error-detail {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--color-v3-text-var);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .floating-toggle-button {
   position: absolute;
   z-index: 3;
@@ -186,7 +270,7 @@ onDeactivated(() => {
 .notice-stack {
   position: fixed;
   z-index: 1000;
-  top: 42px;
+  top: calc(var(--desktop-titlebar, 0px) + 42px);
   left: 50%;
   display: flex;
   flex-direction: column;
@@ -200,7 +284,7 @@ onDeactivated(() => {
 .callout {
   position: relative;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   max-width: min(100%, 400px);
   border: 1px solid var(--color-v3-outline);
   border-radius: 6px;
@@ -218,14 +302,18 @@ onDeactivated(() => {
   flex-grow: 1;
   align-items: flex-start;
   min-width: 200px;
-  max-height: 20vh;
   margin-right: 4px;
   padding: 12px 40px 12px 12px;
-  overflow: auto;
+  overflow: hidden;
 }
 
 .icon {
+  flex: none;
   margin-right: 12px;
+}
+
+.notice-disclosure {
+  margin: -2px 4px -2px -6px;
 }
 
 .success-callout .icon {
@@ -236,16 +324,26 @@ onDeactivated(() => {
   color: var(--color-v3-accent-3);
 }
 
-/* message 是提示正文，最多显示三行 */
+/* message 是提示正文，默认最多显示三行，展开后限高滚动 */
 .message {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+
+.message.clamped {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   line-clamp: 3;
-  font-size: 14px;
-  line-height: 20px;
-  overflow-wrap: anywhere;
+}
+
+.message.expanded {
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
 .studio-notice-enter-active,

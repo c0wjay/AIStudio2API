@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // requestBodyLimit 是单个请求或响应正文保存的最大字节数
@@ -39,7 +40,7 @@ type RequestLedger interface {
 }
 
 // UsageDimensions 是用量可筛选与分组的维度
-var UsageDimensions = []string{"model", "account", "channel", "protocol", "state"}
+var UsageDimensions = []string{"model", "account", "channel", "protocol", "state", "api_key"}
 
 // UsageFilters 按维度限定参与统计的请求，同一维度内多个取值为或关系
 type UsageFilters map[string][]string
@@ -52,6 +53,8 @@ type UsageQuery struct {
 	Location *time.Location
 	Filters  UsageFilters
 	Stack    string
+	// Attempts 为真时 UsagePairs 按实际发往上游的尝试汇总各账户与模型的次数，含对冲落败、换号前失败与内容策略失败
+	Attempts bool
 }
 
 // UsageLatency 汇总一组请求的平均值与分位耗时
@@ -115,7 +118,7 @@ type UsageRecent struct {
 	Tokens   int64 `json:"tokens"`
 }
 
-// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
+// UsageReport 返回用量看板的汇总、上一周期、当前吞吐、估算费用、各 API key 的估算费用与未计价模型、逐桶趋势、堆叠序列、分项与筛选候选
 type UsageReport struct {
 	From           time.Time               `json:"from"`
 	To             time.Time               `json:"to"`
@@ -126,6 +129,7 @@ type UsageReport struct {
 	Previous       UsageStats              `json:"previous"`
 	Cost           float64                 `json:"cost"`
 	PreviousCost   float64                 `json:"previous_cost"`
+	APIKeyCost     map[string]float64      `json:"api_key_cost"`
 	UnpricedModels []string                `json:"unpriced_models"`
 	Recent         UsageRecent             `json:"recent"`
 	Buckets        []UsageBucket           `json:"buckets"`
@@ -144,6 +148,14 @@ type RequestAttempt struct {
 	// Hedge 表示首事件超时后发起的备用请求，Superseded 表示另一方先返回首事件后被取消
 	Hedge      bool `json:"hedge,omitempty"`
 	Superseded bool `json:"superseded,omitempty"`
+}
+
+// UpstreamCall 记录一次实际发往上游的生成调用
+type UpstreamCall struct {
+	Account     string `json:"account"`
+	Channel     string `json:"channel"`
+	State       string `json:"state,omitempty"`
+	RateLimited bool   `json:"rate_limited,omitempty"`
 }
 
 // FirstEventLatency 是一个模型与通道近期原请求首事件等待的 p95 与样本数
@@ -200,29 +212,33 @@ type ProofPhasesMS struct {
 
 // UsageRecord 是一条已完成请求的账本记录
 type UsageRecord struct {
-	ID              string           `json:"id"`
-	Time            time.Time        `json:"time"`
-	Protocol        string           `json:"protocol"`
-	Path            string           `json:"path"`
-	Model           string           `json:"model"`
-	Account         string           `json:"account"`
-	Channel         string           `json:"channel"`
-	Status          int              `json:"status"`
-	State           string           `json:"state"`
-	DurationMS      int64            `json:"duration_ms"`
-	FirstEventMS    int64            `json:"first_event_ms"`
-	QueueMS         int64            `json:"queue_ms"`
-	ProofMS         int64            `json:"proof_ms"`
-	ProofPhases     ProofPhasesMS    `json:"proof_phases"`
-	InputTokens     int64            `json:"input_tokens"`
-	CachedTokens    int64            `json:"cached_tokens"`
-	ReasoningTokens int64            `json:"reasoning_tokens"`
-	ReplyTokens     int64            `json:"reply_tokens"`
-	TotalTokens     int64            `json:"total_tokens"`
-	ToolCalls       int              `json:"tool_calls"`
-	Error           string           `json:"error"`
-	Attempts        []RequestAttempt `json:"attempts"`
-	HasBody         bool             `json:"has_body"`
+	ID                     string           `json:"id"`
+	Time                   time.Time        `json:"time"`
+	Protocol               string           `json:"protocol"`
+	Path                   string           `json:"path"`
+	Model                  string           `json:"model"`
+	Account                string           `json:"account"`
+	Channel                string           `json:"channel"`
+	APIKey                 string           `json:"api_key"`
+	Status                 int              `json:"status"`
+	State                  string           `json:"state"`
+	DurationMS             int64            `json:"duration_ms"`
+	FirstEventMS           int64            `json:"first_event_ms"`
+	QueueMS                int64            `json:"queue_ms"`
+	ProofMS                int64            `json:"proof_ms"`
+	ProofPhases            ProofPhasesMS    `json:"proof_phases"`
+	InputTokens            int64            `json:"input_tokens"`
+	CachedTokens           int64            `json:"cached_tokens"`
+	ReasoningTokens        int64            `json:"reasoning_tokens"`
+	ReplyTokens            int64            `json:"reply_tokens"`
+	TotalTokens            int64            `json:"total_tokens"`
+	ToolCalls              int              `json:"tool_calls"`
+	ReplyTool              bool             `json:"reply_tool"`
+	ReplyToolCalls         int              `json:"reply_tool_calls"`
+	ReplyToolContinuations int              `json:"reply_tool_continuations"`
+	Error                  string           `json:"error"`
+	Attempts               []RequestAttempt `json:"attempts"`
+	HasBody                bool             `json:"has_body"`
 }
 
 // UsageRecordPage 是按完成时间倒序的一页请求记录，NextCursor 为空表示没有更早的记录
@@ -329,7 +345,7 @@ func (s *server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	if value := values.Get("stack"); value != "" {
 		if !slices.Contains(UsageDimensions, value) {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol 或 state")
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "stack 必须是 model、account、channel、protocol、state 或 api_key")
 			return
 		}
 		query.Stack = value
@@ -349,7 +365,8 @@ func (s *server) handleUsagePairs(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values)})
+	attempts := values.Get("attempts") == "1" || strings.EqualFold(values.Get("attempts"), "true")
+	pairs, err := s.config.Ledger.UsagePairs(r.Context(), UsageQuery{From: from, To: to, Filters: parseUsageFilters(values), Attempts: attempts})
 	if err != nil {
 		writeAdminError(w, statusFromError(err), "usage_failed", err.Error())
 		return
@@ -447,7 +464,26 @@ func (capture *bodyCapture) add(data []byte) {
 func (capture *bodyCapture) result() (string, int64) {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
-	return capture.data.String(), capture.size
+	text := capture.data.String()
+	if capture.size > int64(len(text)) {
+		text = trimIncompleteUTF8(text)
+	}
+	return text, capture.size
+}
+
+// trimIncompleteUTF8 截断字节前缀时去掉末尾不完整的 UTF-8 多字节序列，不产生 U+FFFD
+func trimIncompleteUTF8(text string) string {
+	end := len(text)
+	for cut := 1; cut < utf8.UTFMax && cut <= end; cut++ {
+		start := end - cut
+		if utf8.RuneStart(text[start]) {
+			if utf8.FullRuneInString(text[start:end]) {
+				return text
+			}
+			return text[:start]
+		}
+	}
+	return text
 }
 
 // captureReader 在读取请求正文时复制前缀

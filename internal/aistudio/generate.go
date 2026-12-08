@@ -46,8 +46,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if err != nil {
 		return nil, 0, err
 	}
-	if config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
+	if len(config) > 8 && config[8] != nil && responseSchemaBeyondPlayground(request.Config, config[8].([]any)) {
 		config[7], config[8] = "application/json", nil
+		config = trimWireNil(config)
 		request.System = append(slices.Clone(request.System), describedSchema("", request.Config.responseSchema()))
 	}
 	if defaults.ContinuedOutputTokens > 0 {
@@ -90,7 +91,7 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if len(request.System) > 0 {
 		wire[5] = encodeSystemInstruction(request.System)
 	}
-	if explicitTools {
+	if len(tools) > 0 {
 		wire[6] = tools
 	}
 	if defaults.ContinuedOutputTokens == 0 {
@@ -109,6 +110,9 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	if request.continuationToken != "" {
 		wire[16] = request.continuationToken
+	}
+	for len(wire) > 5 && wire[len(wire)-1] == nil {
+		wire = wire[:len(wire)-1]
 	}
 	return marshalWAAArray(wire, 5)
 }
@@ -192,26 +196,14 @@ func resolveGenerationSettings(config GenerationConfig, defaults GenerationDefau
 	effort := normalizedReasoningEffort(config.ReasoningEffort)
 	hasReasoningEffort := effort != ""
 	thinkingBudget := config.ThinkingBudget
-	switch effort {
-	case "":
-	case "low":
-		thinkingLevel = 1
-	case "medium":
-		thinkingLevel = 2
-	case "high":
-		thinkingLevel = 3
-	case "xhigh", "extra_high", "max":
-		thinkingLevel = 5
-	case "minimal":
-		thinkingLevel = 4
-	case "none":
-		thinkingLevel = 4
-		if !defaults.ThinkingLevel && defaults.ThinkingBudget && thinkingBudget == nil {
+	if parsed, ok, err := parseReasoningEffortLevel(effort, 5); err != nil {
+		return settings, err
+	} else if ok {
+		thinkingLevel = parsed
+		if effort == "none" && !defaults.ThinkingLevel && defaults.ThinkingBudget && thinkingBudget == nil {
 			zero := int64(0)
 			thinkingBudget = &zero
 		}
-	default:
-		return settings, fmt.Errorf("reasoning effort 必须是 none、minimal、low、medium、high、xhigh、extra_high 或 max")
 	}
 	if hasReasoningEffort && defaults.ThinkingLevel {
 		thinkingLevel = closestSupportedThinkingLevel(thinkingLevel, defaults.ThinkingLevels)
@@ -329,7 +321,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if settings.responseSchema != nil {
 		wire[8] = playgroundSchema(settings.responseSchema, true, true)
 	}
-	if !defaults.ImageRoute {
+	if defaults.EnhancedCivicAnswers && !slices.Contains(settings.modalities, int64(3)) {
 		wire[13] = int64(1)
 	}
 	if settings.modalities != nil {
@@ -363,7 +355,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if settings.transcription != nil {
 		wire[31] = settings.transcription
 	}
-	return wire, nil
+	return trimWireNil(wire), nil
 }
 
 var thinkingLevelsByEffort = []int64{4, 1, 2, 3, 5}
@@ -588,11 +580,11 @@ func mixedMediaResolution(global string, contents []Content) bool {
 // defaultSpeechVoice 是官网单说话人的默认声音
 const defaultSpeechVoice = "Zephyr"
 
-// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用默认声音
+// applyModelMediaDefaults 按 EffectiveResponseModalities 设置输出模态，TTS 模型未设置声音时使用模型目录默认声音，目录未给出时回退默认声音
 func applyModelMediaDefaults(config GenerationConfig, model Model) GenerationConfig {
 	config.ResponseModalities = EffectiveResponseModalities(config.ResponseModalities, model)
 	if speech := config.SpeechConfig; model.Capabilities["speech_route"] && (speech == nil || strings.TrimSpace(speech.VoiceName) == "" && strings.TrimSpace(speech.Voice) == "" && len(speech.Speakers) == 0) {
-		config.SpeechConfig = &SpeechConfig{VoiceName: defaultSpeechVoice}
+		config.SpeechConfig = &SpeechConfig{VoiceName: cmp.Or(strings.TrimSpace(model.DefaultVoice), defaultSpeechVoice)}
 		if speech != nil {
 			config.SpeechConfig.LanguageCode = speech.LanguageCode
 		}
@@ -637,7 +629,7 @@ func applySpeechTranscript(contents []Content, model Model, config GenerationCon
 		return contents
 	}
 	if model.Capabilities["speech_metadata"] {
-		return splitSpeakerSegments(contents, config.SpeechConfig.Speakers)
+		return SplitSpeakerSegments(contents, config.SpeechConfig.Speakers)
 	}
 	result := foldSpeechMetadata(contents)
 	for contentIndex, content := range result {
@@ -681,8 +673,8 @@ func foldSpeechMetadata(contents []Content) []Content {
 	return result
 }
 
-// splitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
-func splitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
+// SplitSpeakerSegments 把 "说话人: 台词" 文本按多说话人配置拆成带 SpeechMetadata 的分段
+func SplitSpeakerSegments(contents []Content, speakers []SpeakerVoiceConfig) []Content {
 	if len(speakers) == 0 {
 		return contents
 	}
@@ -744,8 +736,15 @@ func speakerSegments(part Part, pattern *regexp.Regexp) []Part {
 
 // validateGenerateRequest 用各账户已载入的模型条目校验请求，任一条目接受即通过，目录未载入时交给生成路径
 func (c *Client) validateGenerateRequest(request GenerateRequest) error {
+	normalized := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	c.catalogMu.RLock()
+	defer c.catalogMu.RUnlock()
 	var first error
-	for _, entry := range c.cachedModelEntries(request.Model) {
+	for _, catalog := range c.catalogs {
+		entry, exists := catalog.lookup(normalized)
+		if !exists {
+			continue
+		}
 		err := validateGenerateEntry(request, entry)
 		if err == nil {
 			return nil
@@ -768,7 +767,7 @@ func validateGenerateEntry(request GenerateRequest, entry modelEntry) error {
 	if err := validateTranscriptionConfig(request.Config.TranscriptionConfig, entry.model); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if stream, task := interactionRoute(entry.model, entry.defaults, ChannelPlayground); stream || task {
+	if interactionRouting(entry.model, entry.defaults, ChannelPlayground).IsInteraction() {
 		return nil
 	}
 	if _, err := encodeGenerationConfig(applyModelMediaDefaults(request.Config, entry.model), entry.defaults); err != nil {
@@ -785,6 +784,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if leased && lease.Channel() == ChannelBuild {
 		return nil, fmt.Errorf("%w: build channel is disabled", ErrInvalidArgument)
 	}
+	if leased && lease.Channel() == ChannelAssistant {
+		return nil, fmt.Errorf("%w: -build assistant channel is disabled", ErrInvalidArgument)
+	}
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	if strings.HasSuffix(modelID, assistantModelSuffix) {
 		return nil, fmt.Errorf("%w: -build models are disabled", ErrInvalidArgument)
@@ -798,7 +800,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	const build = false
 	channel := ChannelPlayground
-	interaction, task := interactionRoute(entry.model, entry.defaults, channel)
+	route := interactionRouting(entry.model, entry.defaults, channel)
+	if leased {
+		route = lease.routeFor(route)
+		entry.defaults.InteractionStream, entry.defaults.InteractionTask = route.IsStream(), route.IsTask()
+		entry.defaults.InteractionAgent, entry.defaults.InteractionModel = route.IsAgent(), route.IsModel()
+	}
 	apiKey, _ := ctx.Value(apiKeyContextKey{}).(string)
 	const assistant = false
 	if chineseRewriteEligible(request, entry) {
@@ -810,10 +817,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if thinkingGuardEligible(request, entry) {
 		request = applyThinkingGuard(request, entry)
 	}
-	restoring := request.restoreModelTurns && !build && !assistant && !interaction && !task
-	if restoring {
+	restoring := request.restoreModelTurns && !build && !assistant && !route.IsAgent()
+	if restoring && c.turns != nil {
 		var tip turnLink
 		request.Contents, request.turnToken, tip = c.turns.restore(apiKey, request.Contents)
+		if route.IsInteraction() {
+			request.turnToken = ""
+		}
 		request.turnChain = turnChain{contents: request.Contents, tip: tip}
 	}
 	if err := validateVideoParts(request.Contents); err != nil {
@@ -829,14 +839,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 		}
 	}
-	if interaction {
+	if route.IsStream() && entry.defaults.VideoOutput {
 		request.Tools = Tools{}
 	}
-	request, contract, err := prepareToolRequest(request, true)
+	useReplyTool := !route.IsInteraction() && replyToolEligible(request, entry, build, assistant)
+	request, contract, err := prepareToolRequestWithReplyTool(request, true, useReplyTool)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	if !interaction && !task && replyToolEligible(request, entry, build, assistant) {
+	reportReplyToolActive(ctx, useReplyTool)
+	if useReplyTool {
 		request = applyReplyTool(request)
 		if contract == nil {
 			contract = &toolContract{}
@@ -853,11 +865,19 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			return nil, err
 		}
 	}
-	if interaction {
-		return c.generateInteraction(ctx, request, entry)
+	if route.IsStream() {
+		events, err := c.generateInteraction(ctx, request, entry, route, apiKey, restoring)
+		if err != nil {
+			return nil, err
+		}
+		return contract.forward(ctx, events), nil
 	}
-	if task {
-		return c.generateInteractionTask(ctx, request, entry)
+	if route.IsTask() {
+		events, err := c.generateInteractionTask(ctx, request, entry, route, apiKey, restoring)
+		if err != nil {
+			return nil, err
+		}
+		return contract.forward(ctx, events), nil
 	}
 	request.Config = applyModelMediaDefaults(request.Config, entry.model)
 	request.ImageRoute = entry.defaults.ImageRoute
@@ -903,16 +923,28 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		providerModel := entry.model.ID
 		// sentOutput 表示下游已收到本次生成的事件
 		sentOutput := false
-		send := func(event Event) error {
-			providerModel = cmp.Or(event.ProviderModel, providerModel)
-			event.ProviderModel = providerModel
+		contractState := contract.newState(ctx)
+		writeEvent := func(event Event) bool {
 			select {
 			case events <- event:
 				sentOutput = true
-				return nil
+				return true
 			case <-ctx.Done():
+				return false
+			}
+		}
+		defer func() {
+			if ctx.Err() == nil {
+				contractState.close(writeEvent)
+			}
+		}()
+		send := func(event Event) error {
+			providerModel = cmp.Or(event.ProviderModel, providerModel)
+			event.ProviderModel = providerModel
+			if !contractState.push(event, writeEvent) {
 				return ctx.Err()
 			}
+			return nil
 		}
 		var usage *Usage
 		var finish *Event
@@ -932,6 +964,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			held = nil
 			return nil
 		}
+		// roundParts 记录当前上游回合收到的未合并 Part，用于回复工具在 more=true 提前收尾时自动构造续接轮
+		var roundParts []Part
 		matchedStopSequence := ""
 		emitEvent := func(event Event) error {
 			turn.turnToken = cmp.Or(event.TurnToken, turn.turnToken)
@@ -952,8 +986,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				if !hiddenTool || !serverToolReplayable(event) {
 					output.Add(event)
-					if restoring && event.HasContent() {
-						turn.parts = append(turn.parts, clonePart(event.Part))
+					if event.HasContent() {
+						if restoring {
+							turn.parts = append(turn.parts, clonePart(event.Part))
+						}
+						if useReplyTool {
+							roundParts = append(roundParts, clonePart(event.Part))
+						}
 					}
 					committed = committed || !event.Thought && event.payload()
 				}
@@ -991,6 +1030,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 		}
 		err := decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+		response.finish(err)
 		// 写代码助手的调用块错误已在 trajectory 内重答，这里只重新生成发送与读取失败
 		for regenerated := 0; regenerated < regenerations && regenerable(ctx, err, finish, committed) && (err != nil || !assistant); regenerated++ {
 			if err != nil {
@@ -1000,7 +1040,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			stopClose()
 			_ = response.Body.Close()
-			usage, finish, held, turn, roundUsage, output = nil, nil, nil, modelTurn{}, nil, Output{}
+			usage, finish, held, turn, roundUsage, output, roundParts = nil, nil, nil, modelTurn{}, nil, Output{}, nil
+			contractState = contract.newState(ctx)
 			if response, decodeStream, err = sendRequest(); err != nil {
 				if ctx.Err() == nil {
 					_ = send(Event{Kind: EventError, Err: err})
@@ -1010,17 +1051,77 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose = closeOnCancel(response)
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
+		}
+		// 模型在回复工具开启时若发出 final(more=true) 后即结束回合（期待工具返回），自动回传 functionResponse 续接剩余段落
+		replyContinued := false
+		for replyRound := 0; useReplyTool && !build && !assistant && replyRound < maxReplyToolContinuationRounds && ctx.Err() == nil && err == nil && finish != nil && finish.FinishReason == "stop" && !contractState.stopped(); replyRound++ {
+			results, ok := replyToolContinuationResults(roundParts)
+			if !ok {
+				break
+			}
+			replyContinued = true
+			reportReplyToolContinuation(ctx)
+			stopClose()
+			_ = response.Body.Close()
+			prevUsage := cmp.Or(usage, roundUsage)
+			wireRequest.Contents = append(slices.Clip(wireRequest.Contents),
+				Content{Role: RoleAssistant, Parts: roundParts},
+				Content{Role: RoleUser, Parts: results},
+			)
+			wireRequest.continuationProof = ""
+			wireRequest.continuationToken = ""
+			wireRequest.continuationRound = 0
+			wireRequest.turnToken = ""
+			usage, finish, roundUsage, roundParts = nil, nil, nil, nil
+			response, decodeStream, err = sendRequest()
+			for err != nil && retryableAccountError(err) {
+				accounts, ok := accountCtx.Value(continuationAccountsKey{}).(ContinuationAccounts)
+				if !ok {
+					break
+				}
+				next, switchErr := accounts(accountCtx, err)
+				if switchErr != nil {
+					if !errors.Is(switchErr, ErrNoEligibleAccount) {
+						err = errors.Join(err, switchErr)
+					}
+					break
+				}
+				lease, _ := AccountLeaseFromContext(next)
+				switched(next, lease.Account().ID)
+				response, decodeStream, err = sendRequest()
+			}
+			if err != nil {
+				stopClose = func() bool { return false }
+				usage = prevUsage
+				break
+			}
+			stopClose = closeOnCancel(response)
+			err = decodeStream(observeStreamActivity(ctx, response.Body), roundEmit())
+			response.finish(err)
+			if prevUsage != nil {
+				if current := cmp.Or(usage, roundUsage); current != nil {
+					merged := mergeContinuedUsage(*prevUsage, *current)
+					usage = &merged
+				} else {
+					usage = prevUsage
+				}
+			}
 		}
 		if errors.Is(err, errStopSequenceMatched) {
-			_ = response.Body.Close()
+			if response != nil && response.Body != nil {
+				_ = response.Body.Close()
+			}
 			if releaseHeld() != nil {
 				return
 			}
 			finishAtStopSequence(ctx, request, output, stopTokenCount, matchedStopSequence, send)
 			return
 		}
-		if closeErr := response.Body.Close(); err == nil {
-			err = closeErr
+		if response != nil && response.Body != nil {
+			if closeErr := response.Body.Close(); err == nil {
+				err = closeErr
+			}
 		}
 		if ctx.Err() == nil && matcher != nil {
 			if pending := matcher.flush(); pending != "" {
@@ -1035,17 +1136,18 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			err = &ContentPolicyError{Reason: feedback.Reason, Message: feedback.Message}
 			usage = cmp.Or(usage, feedback.Usage)
 		}
-		// trailing 是上游在函数调用之后结束生成的错误，客户端已收到完整的函数调用，按正常完成结束
+		// trailing 是上游在首轮函数调用之后结束生成的错误，客户端已收到完整的函数调用，按正常完成结束；
+		// 回复工具自动续接轮中出错或遇内容策略时不吞错，交由下方流中错误路径写明原因结束。
 		var trailing error
 		switch {
 		case ctx.Err() != nil:
-		case err != nil && calledFunction(output):
+		case err != nil && !replyContinued && calledFunction(output):
 			trailing, err = err, nil
 			finish = &Event{Kind: EventFinish, FinishReason: "stop"}
 			if usage == nil {
 				usage = roundUsage
 			}
-		case finish != nil && contentPolicyFinish(finish.FinishReason) && calledFunction(output):
+		case finish != nil && !replyContinued && contentPolicyFinish(finish.FinishReason) && calledFunction(output):
 			trailing = &ContentPolicyError{Reason: finish.FinishReason, Message: finish.FinishMessage}
 			finish.FinishReason, finish.FinishMessage = "stop", ""
 		}
@@ -1100,7 +1202,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			c.turns.store(apiKey, request.turnChain.tip, turn)
 		}
 	}()
-	return contract.forward(ctx, events), nil
+	return events, nil
 }
 
 // calledFunction 表示本次生成已输出函数调用，上游的函数调用 Part 总是完整到达
@@ -1285,7 +1387,7 @@ func (c *Client) sendPlayground(ctx context.Context, request GenerateRequest, en
 	}
 	request.continuationProof = response.Proof
 	return response, func(source io.Reader, emit func(Event) error) error {
-		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, restoreFunctionNames(request.Tools.Functions, emit), switched)
+		return c.decodePlaygroundRounds(ctx, request, entry.defaults, runtime, source, response.finish, restoreFunctionNames(request.Tools.Functions, emit), switched)
 	}, nil
 }
 
@@ -1301,14 +1403,16 @@ func ContextWithContinuationAccounts(ctx context.Context, accounts ContinuationA
 }
 
 // decodePlaygroundRounds 解码 GenerateContent 流，上游要求续写时携带续写 token 发送下一轮，续写轮以可换账户的错误失败时经上下文中的 ContinuationAccounts 换账户重发并调用 switched，没有其他账户时返回该轮的上游错误，各轮输出依次转发
-func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, emit func(Event) error, switched func(context.Context, string)) error {
+func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext, source io.Reader, finishRound func(error), emit func(Event) error, switched func(context.Context, string)) error {
 	total := int64(0)
 	if defaults.ContinuedOutputTokens > 0 {
 		config, err := encodeGenerationConfig(request.Config, defaults)
 		if err != nil {
 			return err
 		}
-		total, _ = config[3].(int64)
+		if len(config) > 3 {
+			total, _ = config[3].(int64)
+		}
 	}
 	var previous *Usage
 	closeRound := func() {}
@@ -1335,11 +1439,14 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			}
 		}
 		if err := DecodeGenerateStream(source, decoder, forward); err != nil {
+			finishRound(err)
 			return err
 		}
 		if err := decoder.End(); err != nil {
+			finishRound(err)
 			return err
 		}
+		finishRound(nil)
 		if decoder.continuation == "" {
 			return nil
 		}
@@ -1397,6 +1504,7 @@ func (c *Client) decodePlaygroundRounds(ctx context.Context, request GenerateReq
 			stopClose()
 			_ = response.Body.Close()
 		}
+		finishRound = response.finish
 		source = observeStreamActivity(ctx, response.Body)
 	}
 }

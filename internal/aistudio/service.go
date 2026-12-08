@@ -8,38 +8,96 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
+// RequestOptions 保存单次请求与目录同步可热替换的行为选项
+type RequestOptions struct {
+	BuildNativeNonstream   bool
+	BuildChatProtocol      string
+	YouTubeLinks           bool
+	DiscoverHiddenModels   bool
+	StripThoughtSignatures bool
+	ContinuationRewrite    bool
+	ContinuationPrompt     string
+}
+
 // PooledService 在账户租约内调用协议客户端
 type PooledService struct {
 	pool   *AccountPool
 	client *Client
-	// BuildNativeNonstream 让非流式请求优先使用具备资格的 Build 通道
-	BuildNativeNonstream bool
-	// YouTubeLinks 把 user 文本中的 YouTube 链接作为视频外部媒体发送
-	YouTubeLinks bool
-	// DiscoverHiddenModels 让同步账户目录时探测官网前端已配置、ListModels 尚未列出的模型
-	DiscoverHiddenModels bool
-	// StripThoughtSignatures 发送前去掉对话历史中的思考签名
-	StripThoughtSignatures bool
-	// ContinuationRewrite 改写不接受以 model 轮结尾请求的模型的末尾 assistant 轮
-	ContinuationRewrite bool
-	// ContinuationPrompt 是改写末尾 assistant 轮时写入系统指令的续写提示词，为空时末尾 assistant 正文作为最后一轮 user
-	ContinuationPrompt string
+	// options 为运行时热替换的原子请求行为快照
+	options atomic.Pointer[RequestOptions]
 	// omniVideos 记录本进程中尚无结果文件的 Omni 视频任务：值为 nil 时仍在生成，为 error 时生成失败
 	omniVideos sync.Map
 	// inlineMediaMu 保护 inlineMediaUses
 	inlineMediaMu sync.Mutex
 	// inlineMediaUses 是本进程进行中的请求引用的内联附件文件 ID 与引用数
 	inlineMediaUses map[string]int
+}
+
+// SetRequestOptions 原子替换后续请求与目录同步使用的行为选项，不中断进行中的请求
+func (s *PooledService) SetRequestOptions(opts RequestOptions) {
+	copyOpts := opts
+	s.options.Store(&copyOpts)
+	if s.client != nil {
+		s.client.SetBuildChatProtocol(opts.BuildChatProtocol)
+	}
+}
+
+// requestOptions 返回当前生效的行为选项快照，未设置时为零值
+func (s *PooledService) requestOptions() RequestOptions {
+	if opts := s.options.Load(); opts != nil {
+		return *opts
+	}
+	return RequestOptions{}
+}
+
+// ClearHiddenModels 从内存目录与磁盘目录缓存中移除全部官网隐藏模型，返回发生变化的账户数
+func (s *PooledService) ClearHiddenModels() int {
+	changed := s.pool.ClearHiddenModels()
+	for _, accountID := range changed {
+		s.client.ClearHiddenModels(accountID)
+		if source := s.client.modelCatalogSource(accountID); len(source) > 0 {
+			if err := s.pool.SaveCatalogCache(accountID, source); err != nil {
+				slog.Warn("账户模型目录缓存保存失败", "account", accountID, "error", err)
+			}
+		}
+	}
+	return len(changed)
+}
+
+// RefreshBuildCatalog 为单个账户拉取并保存 Build 通道模型目录
+func (s *PooledService) RefreshBuildCatalog(ctx context.Context, accountID string) (bool, error) {
+	lease, owned, err := resolveAccountLease(ctx, s.pool, AccountSelection{AccountID: accountID})
+	if err != nil {
+		return false, err
+	}
+	if owned {
+		defer func() { _ = lease.Release() }()
+	}
+	models, err := s.client.BuildModelsForAccount(ContextWithAccountLease(ctx, lease), accountID)
+	if err != nil {
+		return false, err
+	}
+	if err := s.pool.SetBuildCatalog(accountID, models); err != nil {
+		return false, err
+	}
+	if source := s.client.modelCatalogSource(accountID); len(source) > 0 {
+		if err := s.pool.SaveCatalogCache(accountID, source); err != nil {
+			slog.Warn("账户模型目录缓存保存失败", "account", accountID, "error", err)
+		}
+	}
+	return len(models) > 0, nil
 }
 
 // PoolRequestContextProvider 从租约账户读取协议上下文
@@ -70,8 +128,13 @@ type WorkerProtectedTransportOptions struct {
 type WorkerProtectedTransport struct {
 	transport    *MakerSuiteHTTPTransport
 	workers      ProtectedPreparerProvider
-	setupTimeout time.Duration
+	setupTimeout atomic.Int64
 	runs         *pageRuns
+}
+
+// SetSetupTimeout 更新后续实时会话建连使用的初始化超时
+func (t *WorkerProtectedTransport) SetSetupTimeout(timeout time.Duration) {
+	t.setupTimeout.Store(int64(timeout))
 }
 
 var _ Service = (*PooledService)(nil)
@@ -97,9 +160,11 @@ func NewPoolRequestContextProvider(pool *AccountPool) *PoolRequestContextProvide
 
 // NewWorkerProtectedTransport 创建基于 lazy WAA preparer 的受保护传输
 func NewWorkerProtectedTransport(options WorkerProtectedTransportOptions) *WorkerProtectedTransport {
-	return &WorkerProtectedTransport{
-		transport: options.Transport, workers: options.Workers, setupTimeout: options.SetupTimeout, runs: newPageRuns(),
+	transport := &WorkerProtectedTransport{
+		transport: options.Transport, workers: options.Workers, runs: newPageRuns(),
 	}
+	transport.setupTimeout.Store(int64(options.SetupTimeout))
+	return transport
 }
 
 // DoProtected 写入 fresh proof 后经账户的 WAA 运行时发送 GenerateContent、Build 代理或写代码助手请求，binding 与写入页面输入框的提示词取自关联函数结果后的 contents，页面提示词为最后一个轮次的文本；账户页面再次运行同一对话的 GenerateContent 按官网 Rerun 不写入提示词
@@ -185,18 +250,59 @@ func (t *WorkerProtectedTransport) doPrepared(
 		if prepared.Proof != "" {
 			reportRequestPhase(ctx, RequestPhaseSendingUpstream)
 		}
+		var (
+			callMu   sync.Mutex
+			settle   func(string, bool)
+			sendDone bool
+		)
+		counted := countedUpstreamMethod(rpc.Method) && selection.Method != "countTokens"
+		markSent := func() {
+			if !counted {
+				return
+			}
+			callMu.Lock()
+			if sendDone || settle != nil {
+				callMu.Unlock()
+				return
+			}
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+			callMu.Unlock()
+		}
+		if counted {
+			attemptCtx = camoufoxnative.WithProtectedSent(attemptCtx, markSent)
+			attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{WroteHeaders: markSent})
+		}
 		response, err = worker.SendProtected(attemptCtx, ProtectedRequest{
 			URL: preparedRPC.URL, Headers: headers, Body: preparedRPC.Body, ProofAt: preparedRPC.ProofAt, Prompt: prompt, PagePrompt: prepared.PagePrompt, Proof: prepared.Proof,
 		})
-		if err == nil {
-			break
-		}
-		if !retried && prepared.Proof == "" && errors.Is(err, camoufoxnative.ErrFunctionTabUnavailable) {
+		if err != nil && !retried && prepared.Proof == "" && errors.Is(err, camoufoxnative.ErrFunctionTabUnavailable) {
+			callMu.Lock()
+			sendDone = true
+			callMu.Unlock()
 			continue
 		}
-		return nil, err
+		callMu.Lock()
+		if err == nil && counted && settle == nil {
+			settle = beginUpstreamCall(ctx, lease.Account().Config.Label, string(lease.Channel()))
+		}
+		sendDone = true
+		callSettle := settle
+		callMu.Unlock()
+		if err != nil {
+			settleUpstreamCall(callSettle, err)
+			return nil, err
+		}
+		if response.StatusCode != http.StatusOK && callSettle != nil {
+			callSettle("failed", response.StatusCode == http.StatusTooManyRequests)
+		} else if callSettle != nil {
+			var finishOnce sync.Once
+			response.finishCall = func(callErr error) {
+				finishOnce.Do(func() { settleUpstreamCall(callSettle, callErr) })
+			}
+		}
+		break
 	}
-	saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{})}
+	saving := &cookieSavingBody{ReadCloser: response.Body, done: make(chan struct{}), ctx: ctx, finish: response.finishCall}
 	go func() {
 		defer close(saving.done)
 		browserState, err := worker.BrowserStorageState(ctx)
@@ -216,13 +322,22 @@ func (t *WorkerProtectedTransport) doPrepared(
 // cookieSavingBody 是在后台写回响应 Cookie 的上游正文，关闭时等待写回完成并返回其错误
 type cookieSavingBody struct {
 	io.ReadCloser
-	done chan struct{}
-	err  error
+	done   chan struct{}
+	err    error
+	ctx    context.Context
+	finish func(error)
 }
 
 // Close 关闭上游正文并返回 Cookie 写回的结果
 func (body *cookieSavingBody) Close() error {
 	closeErr := body.ReadCloser.Close()
+	if body.finish != nil {
+		if body.ctx != nil && body.ctx.Err() != nil {
+			body.finish(body.ctx.Err())
+		} else {
+			body.finish(closeErr)
+		}
+	}
 	<-body.done
 	return errors.Join(closeErr, body.err)
 }
@@ -279,22 +394,42 @@ func bindingPrompt(request GenerateRequest) (string, error) {
 	if len(request.Contents) == 0 {
 		return "", fmt.Errorf("GenerateContent contents 不能为空")
 	}
-	values := make([]string, 0)
+	size, parts := 0, 0
 	for _, content := range request.Contents {
 		for _, part := range content.Parts {
+			parts++
 			switch {
 			case part.Text != "":
-				values = append(values, part.Text)
+				size += len(part.Text)
 			case part.InlineData != nil:
-				values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Data))
+				size += base64.StdEncoding.EncodedLen(len(part.InlineData.Data))
 			case part.File != nil:
-				values = append(values, part.File.ID)
-			default:
-				values = append(values, "")
+				size += len(part.File.ID)
 			}
 		}
 	}
-	return strings.Join(values, " "), nil
+	var binding strings.Builder
+	binding.Grow(size + parts)
+	written := 0
+	for _, content := range request.Contents {
+		for _, part := range content.Parts {
+			if written > 0 {
+				binding.WriteByte(' ')
+			}
+			written++
+			switch {
+			case part.Text != "":
+				binding.WriteString(part.Text)
+			case part.InlineData != nil:
+				encoder := base64.NewEncoder(base64.StdEncoding, &binding)
+				_, _ = encoder.Write(part.InlineData.Data)
+				_ = encoder.Close()
+			case part.File != nil:
+				binding.WriteString(part.File.ID)
+			}
+		}
+	}
+	return binding.String(), nil
 }
 
 // contentsText 返回各 Part 的文本以空格连接，作为写入页面输入框的提示词
@@ -333,11 +468,11 @@ func (s *PooledService) Models(ctx context.Context) ([]Model, error) {
 			targets = append(targets, status)
 		}
 	}
-	models := make([]Model, 0)
+	var lists [][]Model
 	available := 0
 	var failures GroupedErrors
 	for _, result := range s.refreshModelCatalogs(ctx, targets) {
-		models = mergeModels(models, result.models)
+		lists = append(lists, result.models)
 		if result.available {
 			available++
 		}
@@ -354,7 +489,7 @@ func (s *PooledService) Models(ctx context.Context) ([]Model, error) {
 		}
 		return nil, ErrNoEligibleAccount
 	}
-	return models, nil
+	return mergeModels(lists...), nil
 }
 
 // RefreshAccountModels 占用指定账户的一个普通槽位刷新其权益与模型目录，不受账户启用、调度状态与冷却限制；reload 为 true 时重新载入账户页面
@@ -543,13 +678,13 @@ func (s *PooledService) verificationGeneration(ctx context.Context, lease *Accou
 func (s *PooledService) CachedModels() []Model {
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
-	models := make([]Model, 0)
+	lists := make([][]Model, 0, len(s.pool.accounts)+1)
 	for _, account := range s.pool.accounts {
 		if account != nil && account.Config.Enabled {
-			models = mergeModels(models, account.Models)
+			lists = append(lists, account.Models)
 		}
 	}
-	return mergeModels(models, s.pool.buildOnlyModelsLocked())
+	return mergeModels(append(lists, s.pool.buildOnlyModelsLocked())...)
 }
 
 type accountModelsResult struct {
@@ -559,25 +694,23 @@ type accountModelsResult struct {
 	err       error
 }
 
+// modelCatalogRefreshConcurrency 是同时刷新模型目录的账户数上限
+const modelCatalogRefreshConcurrency = 32
+
+// refreshModelCatalogs 并发刷新各账户的模型目录，结果按 statuses 的顺序排列
 func (s *PooledService) refreshModelCatalogs(ctx context.Context, statuses []AccountStatus) []accountModelsResult {
-	results := make(chan accountModelsResult, len(statuses))
+	results := make([]accountModelsResult, len(statuses))
+	limit := make(chan struct{}, modelCatalogRefreshConcurrency)
 	var refreshes sync.WaitGroup
-	for _, status := range statuses {
-		refreshes.Add(1)
-		go func(status AccountStatus) {
-			defer refreshes.Done()
-			results <- s.modelsForStatus(ctx, status)
-		}(status)
+	for index, status := range statuses {
+		limit <- struct{}{}
+		refreshes.Go(func() {
+			defer func() { <-limit }()
+			results[index] = s.modelsForStatus(ctx, status)
+		})
 	}
-	go func() {
-		refreshes.Wait()
-		close(results)
-	}()
-	collected := make([]accountModelsResult, 0, len(statuses))
-	for result := range results {
-		collected = append(collected, result)
-	}
-	return collected
+	refreshes.Wait()
+	return results
 }
 
 func (s *PooledService) modelsForStatus(ctx context.Context, status AccountStatus) accountModelsResult {
@@ -630,32 +763,28 @@ func (l *AccountLease) Model(modelID string) (Model, bool) {
 	defer l.pool.mu.Unlock()
 	for _, model := range l.account.Models {
 		if modelMatchesID(model, modelID) {
-			return cloneModels([]Model{model})[0], true
+			return cloneModel(model), true
 		}
 	}
 	return Model{}, false
 }
 
-// InteractionRoute 返回模型在租约账户与当前通道上是否走 CreateInteractionStream 或 CreateInteraction 后台任务
-func (l *AccountLease) InteractionRoute(modelID string) (stream bool, task bool) {
+// InteractionRoute 返回模型在租约账户与当前通道上的 Interaction 选路
+func (l *AccountLease) InteractionRoute(modelID string) InteractionRouting {
 	model, ok := l.Model(modelID)
 	if !ok {
-		return false, false
+		return ResolveInteractionRouting(0, false)
 	}
-	return interactionRoute(model, GenerationDefaults{}, l.Channel())
+	return l.routeFor(interactionRouting(model, GenerationDefaults{}, l.Channel()))
 }
 
-// interactionRoute 返回模型在指定通道上是否走 CreateInteractionStream 或 CreateInteraction 后台任务
-func interactionRoute(model Model, defaults GenerationDefaults, channel Channel) (stream bool, task bool) {
-	if channel == ChannelBuild {
-		return false, false
-	}
-	return model.Capabilities["interaction_stream"] || defaults.InteractionStream,
-		model.Capabilities["interaction_task"] || defaults.InteractionTask
-}
-
-// DefinitiveAuthenticationFailure 判断上游是否明确要求重新认证
+// DefinitiveAuthenticationFailure 判断上游是否明确要求重新认证，合并错误中任一子错误满足即返回 true
 func DefinitiveAuthenticationFailure(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if joined, ok := cur.(interface{ Unwrap() []error }); ok {
+			return slices.ContainsFunc(joined.Unwrap(), DefinitiveAuthenticationFailure)
+		}
+	}
 	if errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
 		return true
 	}
@@ -710,14 +839,15 @@ func (s *PooledService) modelsForLease(ctx context.Context, lease *AccountLease,
 	if err != nil {
 		return nil, s.catalogFailure(leaseCtx, lease, err)
 	}
+	opts := s.requestOptions()
 	var hidden map[string]string
-	if s.DiscoverHiddenModels {
+	if opts.DiscoverHiddenModels {
 		if hidden, err = s.client.DiscoverHiddenModels(leaseCtx, account.ID); err != nil {
 			slog.Warn("探测官网隐藏模型失败", "account", account.ID, "error", err)
 		}
 		models = s.client.accountModels(account.ID)
 	}
-	if err := s.pool.SetHiddenModels(account.ID, hidden, s.DiscoverHiddenModels && err == nil); err != nil {
+	if err := s.pool.SetHiddenModels(account.ID, hidden, opts.DiscoverHiddenModels && err == nil); err != nil {
 		return nil, err
 	}
 	buildEnabled := s.pool.BuildEnabled()
@@ -773,14 +903,17 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	if modelID == "" {
 		return TokenCount{}, fmt.Errorf("%w: CountTokens model 不能为空", ErrInvalidArgument)
 	}
+	opts := s.requestOptions()
 	request.System = clientSystem(request.System)
 	request.Contents = dropUserRejected(request.Contents)
-	if s.YouTubeLinks {
+	if opts.YouTubeLinks {
 		request.Contents = attachYouTubeLinks(request.Contents)
 	}
-	if s.StripThoughtSignatures {
+	if opts.StripThoughtSignatures {
 		request.Contents = stripThoughtSignatures(request.Contents)
 	}
+	var droppedMedia *assistantMediaCountMap
+	request.Contents, droppedMedia = dropUnsupportedAssistantMedia(request.Contents, true)
 	systemOnly := len(request.Contents) == 0
 	if systemOnly {
 		if strings.TrimSpace(SystemText(request.System)) == "" {
@@ -798,6 +931,9 @@ func (s *PooledService) CountTokens(ctx context.Context, request TokenCountReque
 	})
 	if systemOnly && len(count.Contents) == 1 {
 		count = systemOnlyCount(count)
+	}
+	if err == nil && droppedMedia != nil {
+		count.Contents = droppedMedia.restore(count.Contents, count.System != nil)
 	}
 	return count, err
 }
@@ -863,7 +999,8 @@ func (s *PooledService) ValidateGenerateRequest(request GenerateRequest) error {
 	if modelID == "" {
 		return fmt.Errorf("%w: GenerateContent model 不能为空", ErrInvalidArgument)
 	}
-	request.System, request.Contents = normalizeTurns(request.System, request.Contents, s.rewritesAssistantTail(modelID), s.ContinuationPrompt)
+	opts := s.requestOptions()
+	request.System, request.Contents = normalizeTurns(request.System, request.Contents, shouldRewriteAssistantTail(modelID, opts.ContinuationRewrite), opts.ContinuationPrompt)
 	if len(request.Contents) == 0 {
 		return fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
 	}
@@ -876,12 +1013,17 @@ func (s *PooledService) ValidateGenerateRequest(request GenerateRequest) error {
 
 // generateTurns 返回 Generate 发往上游前改写的系统指令与对话轮
 func (s *PooledService) generateTurns(request GenerateRequest) ([]string, []Content) {
+	return s.generateTurnsWith(request, s.requestOptions())
+}
+
+// generateTurnsWith 按指定选项快照改写系统指令与对话轮
+func (s *PooledService) generateTurnsWith(request GenerateRequest, opts RequestOptions) ([]string, []Content) {
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
-	system, contents := normalizeTurns(request.System, request.Contents, s.rewritesAssistantTail(modelID), s.ContinuationPrompt)
-	if s.YouTubeLinks {
+	system, contents := normalizeTurns(request.System, request.Contents, shouldRewriteAssistantTail(modelID, opts.ContinuationRewrite), opts.ContinuationPrompt)
+	if opts.YouTubeLinks {
 		contents = attachYouTubeLinks(contents)
 	}
-	if s.StripThoughtSignatures {
+	if opts.StripThoughtSignatures {
 		contents = stripThoughtSignatures(contents)
 	}
 	return system, contents
@@ -893,11 +1035,12 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 	if modelID == "" {
 		return nil, fmt.Errorf("%w: GenerateContent model 不能为空", ErrInvalidArgument)
 	}
-	request.System, request.Contents = s.generateTurns(request)
+	opts := s.requestOptions()
+	request.System, request.Contents = s.generateTurnsWith(request, opts)
 	if len(request.Contents) == 0 {
 		return nil, fmt.Errorf("%w: 请求没有系统提示或对话内容", ErrInvalidArgument)
 	}
-	request.restoreModelTurns = !s.StripThoughtSignatures
+	request.restoreModelTurns = !opts.StripThoughtSignatures
 	resourceID, err := s.pool.ResourceIDForContents(ctx, request.Contents)
 	if err != nil {
 		return nil, err
@@ -908,7 +1051,7 @@ func (s *PooledService) Generate(ctx context.Context, request GenerateRequest) (
 		AccountID:  strings.TrimSpace(request.AccountID),
 		ResourceID: resourceID,
 	}
-	if RequestNeedsBuild(request) || request.Unary && s.BuildNativeNonstream {
+	if RequestNeedsBuild(request) || request.Unary && opts.BuildNativeNonstream {
 		selection.PreferredChannel = ChannelBuild
 	}
 	pinned := selection.AccountID != "" || selection.ResourceID != ""
@@ -1056,47 +1199,53 @@ func forwardEventsWithLease(
 	}
 }
 
-func mergeModels(base []Model, additions []Model) []Model {
-	merged := make(map[string]Model, len(base)+len(additions))
-	for _, model := range append(cloneModels(base), cloneModels(additions)...) {
-		current, exists := merged[model.ID]
-		if !exists {
-			merged[model.ID] = model
-			continue
+// mergeModels 依次合并多个目录，同一 ID 的模型合并方法、能力与选项，顺序按各目录的上游顺序，每个模型只复制一次
+func mergeModels(lists ...[]Model) []Model {
+	merged := make(map[string]Model)
+	for _, models := range lists {
+		for _, model := range models {
+			current, exists := merged[model.ID]
+			if !exists {
+				merged[model.ID] = cloneModel(model)
+				continue
+			}
+			current.Methods = unionOrdered(current.Methods, model.Methods)
+			if current.Name == "" {
+				current.Name = model.Name
+			}
+			if current.Description == "" {
+				current.Description = model.Description
+			}
+			current.InputTokenLimit = minimumPositive(current.InputTokenLimit, model.InputTokenLimit)
+			current.OutputTokenLimit = minimumPositive(current.OutputTokenLimit, model.OutputTokenLimit)
+			if current.Capabilities == nil && len(model.Capabilities) > 0 {
+				current.Capabilities = make(map[string]bool, len(model.Capabilities))
+			}
+			for name, enabled := range model.Capabilities {
+				current.Capabilities[name] = current.Capabilities[name] || enabled
+			}
+			if current.CapabilityOptions == nil && len(model.CapabilityOptions) > 0 {
+				current.CapabilityOptions = make(map[string][]string, len(model.CapabilityOptions))
+			}
+			for name, values := range model.CapabilityOptions {
+				current.CapabilityOptions[name] = unionOrdered(current.CapabilityOptions[name], values)
+			}
+			if len(current.VoiceDetails) == 0 {
+				current.VoiceDetails = model.VoiceDetails
+			}
+			if current.DefaultVoice == "" {
+				current.DefaultVoice = model.DefaultVoice
+			}
+			if len(current.Languages) == 0 {
+				current.Languages = model.Languages
+			}
+			current.AccessModes = unionInt64(current.AccessModes, model.AccessModes)
+			current.Paid = current.Paid || model.Paid
+			merged[model.ID] = current
 		}
-		current.Methods = unionOrdered(current.Methods, model.Methods)
-		if current.Name == "" {
-			current.Name = model.Name
-		}
-		if current.Description == "" {
-			current.Description = model.Description
-		}
-		current.InputTokenLimit = minimumPositive(current.InputTokenLimit, model.InputTokenLimit)
-		current.OutputTokenLimit = minimumPositive(current.OutputTokenLimit, model.OutputTokenLimit)
-		if current.Capabilities == nil && len(model.Capabilities) > 0 {
-			current.Capabilities = make(map[string]bool, len(model.Capabilities))
-		}
-		for name, enabled := range model.Capabilities {
-			current.Capabilities[name] = current.Capabilities[name] || enabled
-		}
-		if current.CapabilityOptions == nil && len(model.CapabilityOptions) > 0 {
-			current.CapabilityOptions = make(map[string][]string, len(model.CapabilityOptions))
-		}
-		for name, values := range model.CapabilityOptions {
-			current.CapabilityOptions[name] = unionOrdered(current.CapabilityOptions[name], values)
-		}
-		if len(current.VoiceDetails) == 0 {
-			current.VoiceDetails = model.VoiceDetails
-		}
-		if len(current.Languages) == 0 {
-			current.Languages = model.Languages
-		}
-		current.AccessModes = unionInt64(current.AccessModes, model.AccessModes)
-		current.Paid = current.Paid || model.Paid
-		merged[model.ID] = current
 	}
 	result := make([]Model, 0, len(merged))
-	for _, id := range upstreamModelOrder(base, additions) {
+	for _, id := range upstreamModelOrder(lists...) {
 		model := merged[id]
 		model.Methods = unionOrdered(nil, model.Methods)
 		result = append(result, model)
@@ -1142,9 +1291,12 @@ func unionInt64(left []int64, right []int64) []int64 {
 
 // unionOrdered 按首次出现的顺序合并两组取值并去重
 func unionOrdered(left []string, right []string) []string {
-	result := slices.Clone(left)
+	result := left
 	for _, value := range right {
 		if !slices.Contains(result, value) {
+			if len(result) == len(left) {
+				result = slices.Clone(left)
+			}
 			result = append(result, value)
 		}
 	}

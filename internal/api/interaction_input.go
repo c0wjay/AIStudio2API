@@ -374,8 +374,8 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			if _, ok := outputAudioEncodings[format.MIME]; format.MIME != "" && !ok {
 				return generate, fmt.Errorf("audio mime_type must be audio/wav, audio/l16, audio/mp3, audio/ogg_opus, audio/alaw or audio/mulaw")
 			}
-			if format.SampleRate < 0 || format.BitRate < 0 {
-				return generate, fmt.Errorf("audio sample_rate and bit_rate must not be negative")
+			if err := validateAudioFormat(format.SampleRate, format.BitRate); err != nil {
+				return generate, fmt.Errorf("audio %w", err)
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":
@@ -857,10 +857,8 @@ func (audio outputAudioFormat) encode(media aistudio.Blob) (aistudio.Blob, error
 	switch {
 	case baseType == "audio/mpeg" && encoding.format == "mp3" && sameRate && audio.BitRate == 0:
 		return aistudio.Blob{MIME: fmt.Sprintf("%s;rate=%d;channels=%d", encoding.content, source.SampleRate, source.Channels), Data: media.Data}, nil
-	case baseType == "audio/l16" && encoding.format == "pcm" && sameRate:
+	case baseType != "audio/mpeg" && encoding.format == "pcm" && sameRate:
 		return media, nil
-	case (baseType == "audio/wav" || baseType == "audio/x-wav") && audio.MIME == "audio/wav" && sameRate:
-		return aistudio.Blob{MIME: "audio/wav", Data: media.Data}, nil
 	}
 	data, encoded, err := encodeAudio(source, audioOutput{Format: encoding.format, SampleRate: audio.SampleRate, BitRate: audio.BitRate})
 	return aistudio.Blob{MIME: fmt.Sprintf("%s;rate=%d;channels=%d", encoding.content, encoded.SampleRate, encoded.Channels), Data: data}, err

@@ -28,6 +28,8 @@ const (
 	analyticsFlushDelay = 5 * time.Second
 	// analyticsJoinInterval 是 gtag 经 analytics.google.com 发送命中时再次附带 _gaz=1 的最小间隔
 	analyticsJoinInterval = 60 * time.Second
+	// analyticsSessionTimeout 是 GA4 同一用户在已授予统计存储（gcs=G111）时复用会话 sid 的超时时长
+	analyticsSessionTimeout = 30 * time.Minute
 	// analyticsConsentDenied 是 Cookie 提示条拒绝后 gtag 命中的同意状态参数
 	analyticsConsentDenied = "gcs=G100&gcd=13q3q3l3q5l1&npa=1&dma=0"
 	// analyticsConsentGranted 是不需要 Cookie 提示条且无本地选择记录时 gtag 命中的同意状态参数
@@ -245,6 +247,7 @@ type analyticsTarget struct {
 	rcb       int
 	ecid      uint32
 	sid       int64
+	sct       int
 	seq       int
 	last      time.Time
 	// gazAt 是上次经 analytics.google.com 发送命中时附带 _gaz=1 的时刻
@@ -278,9 +281,10 @@ type pageAnalytics struct {
 	// granted 表示 2a.json 返回不需要提示条且账户无本地选择记录，广告与统计存储均为 granted
 	granted bool
 	// rewritten 是 GTM 改写主机名后的页面地址
-	rewritten string
-	cid       string
-	shared    map[int]int64
+	rewritten  string
+	cid        string
+	firstVisit bool
+	shared     map[int]int64
 	targets   []*analyticsTarget
 	// loaded 表示 GTM 容器与各 gtag 脚本的载入已结束，此后事件只交给已载入的目标
 	loaded bool
@@ -329,19 +333,25 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 	}
 	analytics.mu.Unlock()
 	pauseContext(ctx, 70*time.Millisecond+rand.N(150*time.Millisecond))
+	var group sync.WaitGroup
 	if tagSample() >= 1-container.Diagnostics {
 		analytics.mu.Lock()
 		experiments := analytics.experiments(container)
 		analytics.mu.Unlock()
-		go func() {
+		group.Go(func() {
 			pauseContext(ctx, 40*time.Millisecond+rand.N(10*time.Millisecond))
-			analytics.diagnoseContainer(container, experiments, containerCached)
-		}()
+			if ctx.Err() != nil {
+				return
+			}
+			analytics.diagnoseContainer(ctx, container, experiments, containerCached)
+		})
 	}
-	var group sync.WaitGroup
 	for index, tag := range analyticsTags {
 		group.Go(func() {
 			pauseContext(ctx, time.Duration(index)*(10*time.Millisecond+rand.N(20*time.Millisecond)))
+			if ctx.Err() != nil {
+				return
+			}
 			target := tagManagerOrigin + "/gtag/js?id=" + tag.id + "&cx=c&gtm=4e" + container.Build
 			cached := runtime.pageCache.notes(target).Tags != nil
 			if runtime.fetchCached(ctx, target, subresourceHeaders(target, "*/*", "script", "")) != nil {
@@ -349,6 +359,9 @@ func (analytics *pageAnalytics) load(ctx context.Context) {
 			}
 			script := runtime.pageCache.notes(target).Tags
 			pauseContext(ctx, 90*time.Millisecond+rand.N(60*time.Millisecond))
+			if ctx.Err() != nil {
+				return
+			}
 			analytics.ready(tag, container, script, target, cached)
 		})
 	}
@@ -376,25 +389,46 @@ func (analytics *pageAnalytics) ready(tag analyticsTag, container *tagScript, sc
 		return
 	}
 	now := time.Now()
+	sid := now.Unix()
+	sct := 1
+	firstVisit := true
+	firstTarget := analytics.cid == ""
+	sessionStart := true
+	if analytics.granted {
+		cid, freshVisit, s, count, freshSession := analytics.runtime.session.analyticsIdentity(tag.id, now)
+		if firstTarget {
+			analytics.cid = cid
+			analytics.firstVisit = freshVisit
+		}
+		firstVisit = analytics.firstVisit
+		sid, sct, sessionStart = s, count, freshSession
+	} else if firstTarget {
+		analytics.cid = strconv.FormatUint(uint64(rand.Uint32()>>1), 10) + "." + strconv.FormatInt(now.Unix(), 10)
+		analytics.firstVisit = true
+	} else {
+		firstVisit = analytics.firstVisit
+	}
 	target := &analyticsTarget{
 		tag: tag, build: container.Build, version: script.Version, container: container.Container, tagExp: analytics.experiments(script),
-		rcb: rand.IntN(20), ecid: rand.Uint32() >> 1, sid: now.Unix(), last: now, script: address, cached: cached,
+		rcb: rand.IntN(20), ecid: rand.Uint32() >> 1, sid: sid, sct: sct, last: now, script: address, cached: cached,
 	}
 	if tagSample() >= 1-script.Diagnostics {
 		target.diagnostics, target.pid = true, rand.Int64N(1<<31)
 		analytics.diagnose(target, false)
 	}
-	first := analytics.cid == ""
-	if first {
-		analytics.cid = strconv.FormatUint(uint64(rand.Uint32()>>1), 10) + "." + strconv.FormatInt(now.Unix(), 10)
-	}
 	analytics.targets = append(analytics.targets, target)
-	view := analyticsEvent{name: "page_view", gtm: true, at: now, params: []string{"_fv=1"}}
-	if first {
-		view.params = append(view.params, "_nsi=1")
+	var params []string
+	if firstVisit {
+		params = append(params, "_fv=1")
+		if firstTarget {
+			params = append(params, "_nsi=1")
+		}
 	}
-	view.params = append(view.params, "_ss=1")
-	view.params = append(view.params, analytics.eventParams(tag, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
+	if sessionStart {
+		params = append(params, "_ss=1")
+	}
+	params = append(params, analytics.eventParams(tag, "ep.percent_scrolled=0", "ep.scroll_increment=0", "ep.scroll_instance=1")...)
+	view := analyticsEvent{name: "page_view", gtm: true, at: now, params: params}
 	analytics.send(target, []analyticsEvent{view}, now)
 }
 
@@ -621,7 +655,10 @@ func (analytics *pageAnalytics) send(target *analyticsTarget, events []analytics
 	if len(events) == 1 && events[0].location != "" {
 		location[1] = "dl=" + uriComponent(events[0].location)
 	}
-	session := []string{"sid=" + strconv.FormatInt(target.sid, 10), "sct=1", segment}
+	session := []string{"sid=" + strconv.FormatInt(target.sid, 10), "sct=" + strconv.Itoa(target.sct), segment}
+	if analytics.granted {
+		analytics.runtime.session.touchAnalyticsSession(tag.id, now)
+	}
 	tfd := "tfd=" + strconv.FormatInt(now.Sub(analytics.runtime.profile.NavigationStart).Milliseconds(), 10)
 	var body []byte
 	if len(events) == 1 {
@@ -675,22 +712,22 @@ func (analytics *pageAnalytics) send(target *analyticsTarget, events []analytics
 	address := collectURL + "?" + strings.Join(query, "&")
 	fallback := analyticsFallbackURL + "?" + strings.Join(fallbackQuery(query, tag.flags), "&")
 	runtime := analytics.runtime
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
+	unloading := runtime.unloading.Load()
+	runtime.startTelemetrySend(unloading, func(ctx context.Context) {
 		response, err := runtime.do(ctx, http.MethodPost, address, body, headers)
 		if err == nil {
 			runtime.drain(response, nil)
+			return
+		}
+		if ctx.Err() != nil {
 			return
 		}
 		analytics.mu.Lock()
 		target.fallbacks++
 		analytics.mu.Unlock()
 		headers.Set("Sec-Fetch-Site", fetchSite(analyticsFallbackURL))
-		anonymous, cancel := context.WithTimeout(withRequestClass(context.Background(), requestClass{anonymous: true}), time.Minute)
-		defer cancel()
-		runtime.drain(runtime.do(anonymous, http.MethodPost, fallback, body, headers))
-	}()
+		runtime.drain(runtime.do(withRequestClass(ctx, requestClass{anonymous: true}), http.MethodPost, fallback, body, headers))
+	})
 }
 
 // tagSample 是 GTM 容器与 gtag 每次载入为 tag 诊断抽样取的随机数
@@ -734,19 +771,18 @@ func (analytics *pageAnalytics) diagnose(target *analyticsTarget, fin bool) {
 	query := "&" + strings.Join(params, "&")
 	address := analyticsDiagnosticsURL + "?id=" + tag.id + query
 	runtime := analytics.runtime
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
+	unloading := fin || runtime.unloading.Load()
+	runtime.startTelemetrySend(unloading, func(ctx context.Context) {
 		runtime.drain(runtime.do(ctx, method, address, nil, headers))
-		if fin {
+		if fin && ctx.Err() == nil {
 			script := target.script + "&is_td=1" + query
 			runtime.drain(runtime.do(ctx, http.MethodGet, script, nil, subresourceHeaders(script, "*/*", "script", "")))
 		}
-	}()
+	})
 }
 
 // diagnoseContainer 像抽中诊断的 GTM 容器一样在 gtm.init 时以图片请求发出 seq=1 的 tag 诊断：experiments 是容器上报的实验，cached 表示容器脚本取自页面缓存
-func (analytics *pageAnalytics) diagnoseContainer(container *tagScript, experiments string, cached bool) {
+func (analytics *pageAnalytics) diagnoseContainer(ctx context.Context, container *tagScript, experiments string, cached bool) {
 	address, err := url.Parse(analytics.container)
 	if err != nil {
 		return
@@ -758,9 +794,9 @@ func (analytics *pageAnalytics) diagnoseContainer(container *tagScript, experime
 	}
 	params := []string{"id=" + id, "v=3", "t=t", "pid=" + strconv.FormatInt(rand.Int64N(1<<31), 10), "gtm=45He" + container.Build + "v9" + container.Version + "za200zd9" + container.Container + "xf1", "seq=1", "exp=" + experiments,
 		"dl=" + uriComponent(strings.TrimPrefix(analytics.location, "https://")), "tdp=" + id + ";" + container.Version + ";0;0;0", "frm=0", "rtg=" + container.Container, slo, "hlo=1", "lst=2", "bt=0", "ct=3", "jsp=16~17", "z=0"}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	reqCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	analytics.runtime.drain(analytics.runtime.do(ctx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
+	analytics.runtime.drain(analytics.runtime.do(reqCtx, http.MethodGet, analyticsDiagnosticsURL+"?"+strings.Join(params, "&"), nil, diagnosticsImageHeaders()))
 }
 
 // diagnosticsImageHeaders 返回 Firefox 以图片请求发出 tag 诊断的请求头

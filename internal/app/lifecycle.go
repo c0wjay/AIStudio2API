@@ -25,6 +25,8 @@ type managedService interface {
 	ApplyCapacity(warmTarget int, maxActive int, startupConcurrency int, perAccountConcurrency int)
 	SetAPIKeyAccounts(map[string][]string)
 	SetRequestPolicy(mapping []config.ModelAlias, maxAccountSwitches int)
+	ApplyHotConfig(config.Config)
+	ApplyChannelsAndHidden(config.Config)
 }
 
 // generationAdmin 表示进程级管理器转交给当前生成服务的管理操作
@@ -53,6 +55,8 @@ type generationAdmin interface {
 	RuntimeConfig(context.Context) (api.RuntimeConfig, error)
 	UpdateRuntimeConfig(context.Context, api.RuntimeConfig) (api.RuntimeConfig, error)
 	ApplyAccountSelection(config.Config)
+	ApplyProxy(string) error
+	ProxyState() (string, []api.AdminProxy)
 	Cooldowns(context.Context) ([]api.AdminCooldown, error)
 	ClearCooldown(ctx context.Context, accountID string, scope string) error
 	Requests(context.Context) ([]api.AdminRequest, error)
@@ -133,10 +137,14 @@ type runtimeManager struct {
 	autoStartCancel context.CancelFunc
 	// settings 是已保存的只决定新请求行为的设置
 	settings atomic.Pointer[requestSettings]
-	ledger   *requestdb.Store
-	prompts  *promptdb.Store
-	states   api.StateStore
-	logs     *logOutput
+	// apiKey 是当前生效的本地 API 密钥与各密钥绑定的账户，保存后原子整体替换
+	apiKey atomic.Pointer[apiKeySnapshot]
+	// egressProxyVal 是管理进程访问外网使用的默认代理，为空时回退系统代理，保存 PROXY 后立即替换
+	egressProxyVal atomic.Pointer[string]
+	ledger         *requestdb.Store
+	prompts        *promptdb.Store
+	states         api.StateStore
+	logs           *logOutput
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务
@@ -156,7 +164,10 @@ func newRuntimeManager(
 		requests.close()
 		return nil, err
 	}
-	generation.service.SetAPIKeyAccounts(apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts, cfg))
+	accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+	generation.service.SetAPIKeyAccounts(accounts)
+	manager.setAPIKey(cfg.ProxyAPIKey, accounts)
+	manager.setEgressProxy(cfg.Proxy)
 	manager.settings.Store(requestSettingsOf(cfg))
 	manager.current = generation
 	manager.wireAccounts(generation)
@@ -164,6 +175,44 @@ func newRuntimeManager(
 		manager.initial = generation
 	}
 	return manager, nil
+}
+
+// apiKeySnapshot 保存同一时刻生效的本地 API 密钥与各密钥绑定的账户
+type apiKeySnapshot struct {
+	keys     string
+	accounts map[string][]string
+}
+
+// setAPIKey 原子更新当前生效的本地 API 密钥与各密钥绑定的账户
+func (manager *runtimeManager) setAPIKey(value string, accounts map[string][]string) {
+	var cloned map[string][]string
+	if len(accounts) > 0 {
+		cloned = make(map[string][]string, len(accounts))
+		for key, ids := range accounts {
+			cloned[key] = append([]string{}, ids...)
+		}
+	}
+	manager.apiKey.Store(&apiKeySnapshot{keys: value, accounts: cloned})
+}
+
+// currentAPIKeyState 原子返回当前生效的本地 API 密钥与各密钥绑定的账户
+func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string) {
+	if value := manager.apiKey.Load(); value != nil {
+		return value.keys, value.accounts
+	}
+	return manager.activeManagement.ProxyAPIKey, apiKeyAccounts(manager.activeManagement.ProxyAPIKey, manager.activeManagement.APIKeyAccounts)
+}
+
+// currentAPIKey 返回当前生效的本地 API 密钥
+func (manager *runtimeManager) currentAPIKey() string {
+	keys, _ := manager.currentAPIKeyState()
+	return keys
+}
+
+// setEgressProxy 原子更新管理进程外联使用的代理配置
+func (manager *runtimeManager) setEgressProxy(rawProxy string) {
+	copyVal := rawProxy
+	manager.egressProxyVal.Store(&copyVal)
 }
 
 // buildRuntimeGeneration 从配置快照创建账户池、Worker 与协议运行时
@@ -237,6 +286,7 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 			return api.AdminStatus{}, err
 		}
 		manager.wireAccounts(next)
+		manager.seedAccountUsage(launchCtx, next)
 	}
 	if launchCtx.Err() != nil {
 		release()
@@ -258,12 +308,12 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 		}
 		return api.AdminStatus{}, err
 	}
+	manager.overrides.Apply(&saved)
 	next.admin.ApplyAccountSelection(saved)
-	next.service.SetAPIKeyAccounts(apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts, manager.activeManagement))
-	next.service.ApplyCapacity(saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency)
-	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
-	next.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
-	manager.settings.Store(requestSettingsOf(saved))
+	manager.applyGenerationHotConfig(next, saved)
+	if saved.Proxy != next.config.Proxy {
+		_ = next.admin.ApplyProxy(saved.Proxy)
+	}
 	manager.mu.Lock()
 	current = manager.current
 	manager.current = next
@@ -342,6 +392,14 @@ func (manager *runtimeManager) StopService(ctx context.Context) (api.AdminStatus
 	return current.admin.StopService(ctx)
 }
 
+// RestartService 停止当前生成服务并以最新配置重新启动
+func (manager *runtimeManager) RestartService(ctx context.Context) (api.AdminStatus, error) {
+	if _, err := manager.StopService(ctx); err != nil {
+		return api.AdminStatus{}, err
+	}
+	return manager.StartService(ctx)
+}
+
 // DownloadCamoufox 在 Camoufox 未就绪且没有进行中的下载时经出口代理在后台开始下载
 func (manager *runtimeManager) DownloadCamoufox(ctx context.Context) (api.AdminStatus, error) {
 	camoufoxnative.PrepareInBackground(manager.egressProxy())
@@ -379,14 +437,16 @@ func (manager *runtimeManager) Close() error {
 
 // requestSettings 是只决定新请求行为的设置，保存后下一个请求即采用，进行中的请求沿用开始时的值
 type requestSettings struct {
-	modes                   api.ResponseModes
-	searchModelAliases      bool
-	googleSearch            bool
-	mediaOutput             string
-	mediaBaseURL            string
+	modes              api.ResponseModes
+	searchModelAliases bool
+	googleSearch       bool
+	mediaOutput        string
+	mediaBaseURL       string
 	replyTool          bool
 	userMessageRewrite string
 	thinkingGuard      bool
+	// sillyTavernKeys 是 For SillyTavern 各项生效的 API key，为空时对全部请求生效
+	sillyTavernKeys []string
 }
 
 // requestSettingsOf 返回 cfg 中只决定新请求行为的设置
@@ -400,7 +460,13 @@ func requestSettingsOf(cfg config.Config) *requestSettings {
 		replyTool:          cfg.ReplyTool,
 		userMessageRewrite: cfg.UserMessageRewrite,
 		thinkingGuard:      cfg.ThinkingGuard,
+		sillyTavernKeys:    config.ScopedAPIKeys(cfg.SillyTavernAPIKeys, cfg.ProxyAPIKey),
 	}
+}
+
+// sillyTavern 判断请求所用的 API key 是否在 For SillyTavern 各项的生效范围内
+func (settings *requestSettings) sillyTavern(ctx context.Context) bool {
+	return len(settings.sillyTavernKeys) == 0 || slices.Contains(settings.sillyTavernKeys, aistudio.APIKeyFromContext(ctx))
 }
 
 // responseModes 返回已保存的非流式保活与假流式设置
@@ -452,7 +518,7 @@ func (manager *runtimeManager) CountTokens(ctx context.Context, request aistudio
 
 // Generate 由当前生成服务生成事件流
 func (manager *runtimeManager) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	if settings := manager.settings.Load(); settings != nil {
+	if settings := manager.settings.Load(); settings != nil && settings.sillyTavern(ctx) {
 		request.ReplyTool = request.ReplyTool || settings.replyTool
 		if request.UserMessageRewrite == "" {
 			request.UserMessageRewrite = settings.userMessageRewrite
@@ -571,9 +637,17 @@ func (manager *runtimeManager) Transcribe(ctx context.Context, request aistudio.
 
 // egressProxy 返回管理进程访问外网的代理：PROXY 的第一个代理，未设置时为系统代理
 func (manager *runtimeManager) egressProxy() string {
-	manager.mu.RLock()
-	proxies := config.ProxyList(manager.current.config.Proxy)
-	manager.mu.RUnlock()
+	raw := ""
+	if value := manager.egressProxyVal.Load(); value != nil {
+		raw = *value
+	} else {
+		manager.mu.RLock()
+		if manager.current != nil {
+			raw = manager.current.config.Proxy
+		}
+		manager.mu.RUnlock()
+	}
+	proxies := config.ProxyList(raw)
 	if len(proxies) > 0 {
 		return proxies[0]
 	}
@@ -762,7 +836,7 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	return value, err
 }
 
-// UpdateRuntimeConfig 保存生成服务配置，账户选择策略、容量设置与只决定新请求行为的设置立即生效
+// UpdateRuntimeConfig 保存生成服务配置，除必须重建生成服务或重启程序的极少数项外，其余设置均对下一次请求立即生效
 func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
 	manager.configMu.Lock()
 	defer manager.configMu.Unlock()
@@ -772,25 +846,35 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 	if err != nil {
 		return updated, err
 	}
-	current.service.SetAPIKeyAccounts(apiKeyAccounts(updated.APIKey, updated.APIKeyAccounts, manager.activeManagement))
-	current.service.ApplyCapacity(
-		updated.WarmWorkerLimit, updated.MaxActiveWorkers, updated.WarmStartupConcurrency, updated.PerAccountConcurrency,
-	)
-	mapping, _ := config.ParseModelMapping(updated.ModelMapping)
-	current.service.SetRequestPolicy(mapping, updated.MaxAccountSwitches)
-	manager.settings.Store(&requestSettings{
-		modes:              api.ResponseModes{NonstreamKeepalive: updated.NonstreamKeepalive, FakeStream: updated.FakeStream},
-		searchModelAliases: updated.SearchModelAliases,
-		googleSearch:       updated.GoogleSearch,
-		mediaOutput:        updated.MediaOutput,
-		mediaBaseURL:       updated.MediaBaseURL,
-		replyTool:          updated.ReplyTool,
-		userMessageRewrite: updated.UserMessageRewrite,
-		thinkingGuard:      updated.ThinkingGuard,
-	})
+	saved, err := config.Load(manager.configPath)
+	if err != nil {
+		return updated, err
+	}
+	manager.overrides.Apply(&saved)
+	manager.activeManagement.ProxyAPIKey = saved.ProxyAPIKey
+	manager.activeManagement.AdminAuthEnabled = saved.AdminAuthEnabled
+	manager.activeManagement.AdminUsername = saved.AdminUsername
+	manager.activeManagement.AdminPassword = saved.AdminPassword
+	manager.applyGenerationHotConfig(current, saved)
+	proxyErr := current.admin.ApplyProxy(saved.Proxy)
+	updated.ActiveProxy, updated.ProxyPool = current.admin.ProxyState()
 	updated = manager.decorateRuntimeConfig(updated, current.config)
-	manager.ledger.SetBodyCapture(updated.RequestBodyLog)
-	return updated, manager.logs.set(updated.LogFile, updated.LogMaxTotalMB)
+	manager.ledger.SetBodyCapture(saved.RequestBodyLog)
+	return updated, errors.Join(proxyErr, manager.logs.set(saved.LogFile, saved.LogMaxTotalMB))
+}
+
+// applyGenerationHotConfig 把保存后立即生效的配置应用到生成服务与管理器
+func (manager *runtimeManager) applyGenerationHotConfig(gen *runtimeGeneration, saved config.Config) {
+	accounts := apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts)
+	gen.service.SetAPIKeyAccounts(accounts)
+	gen.service.ApplyCapacity(saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency)
+	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
+	gen.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
+	gen.service.ApplyHotConfig(saved)
+	gen.service.ApplyChannelsAndHidden(saved)
+	manager.setAPIKey(saved.ProxyAPIKey, accounts)
+	manager.setEgressProxy(saved.Proxy)
+	manager.settings.Store(requestSettingsOf(saved))
 }
 
 // Cooldowns 返回当前生成服务冷却状态
@@ -845,47 +929,32 @@ func (manager *runtimeManager) RecordAccessLog(entry api.AccessLog) {
 
 // decorateRuntimeConfig 标记配置所属的进程级与生成服务生效时机
 func (manager *runtimeManager) decorateRuntimeConfig(value api.RuntimeConfig, active config.Config) api.RuntimeConfig {
+	serviceRunning := false
+	manager.mu.RLock()
+	if manager.current != nil && manager.current.service != nil {
+		serviceRunning = manager.current.service.State() != "STOPPED"
+	}
+	manager.mu.RUnlock()
 	value.ActiveListenAddr = manager.activeManagement.ListenAddr
 	value.ReservedListenAddr = manager.reservedListenAddr
-	value.ActiveAPIKey = manager.activeManagement.ProxyAPIKey
 	value.ActivePreviewListenAddr = manager.previewAddress
-	value.ManagementRestartRequired = value.ListenAddr != value.ActiveListenAddr && value.ListenAddr != value.ReservedListenAddr || value.APIKey != value.ActiveAPIKey ||
+	if manager.requests != nil {
+		value.ActiveRequests = manager.requests.count()
+	}
+	value.ManagementRestartRequired = (value.ListenAddr != value.ActiveListenAddr && value.ListenAddr != value.ReservedListenAddr) ||
 		value.PreviewListenAddr != manager.activeManagement.PreviewListenAddr
-	value.ManagementRestartRequired = value.ManagementRestartRequired ||
-		value.AdminAuthEnabled != manager.activeManagement.AdminAuthEnabled ||
-		value.AdminUsername != manager.activeManagement.AdminUsername ||
-		value.SavedAdminPassword != manager.activeManagement.AdminPassword
-	value.ServiceRestartRequired = !sameDataConfig(value, active, manager.overrides)
+	value.ServiceRestartRequired = serviceRunning && !sameDataConfig(value, active, manager.overrides)
 	return value
 }
 
-// sameDataConfig 比较已保存配置与当前生成服务配置
+// sameDataConfig 比较必须重建生成服务才能生效的配置项（账户目录与 WAA 后端）
 func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dataConfigOverrides) bool {
-	initTimeout, _ := time.ParseDuration(value.InitTimeout)
-	requestTimeout, _ := time.ParseDuration(value.RequestTimeout)
 	saved := config.Config{
-		AuthStates: value.AuthStates, Proxy: value.Proxy,
-		InitTimeout: initTimeout, RequestTimeout: requestTimeout, StripThoughtSignatures: value.StripThoughtSignatures,
-		UpstreamChannels:      value.UpstreamChannels,
-		WAABackend:            value.WAABackend,
-		BuildNativeNonstream:  value.BuildNativeNonstream,
-		YouTubeLinks:          value.YouTubeLinks,
-		DiscoverHiddenModels:  value.DiscoverHiddenModels,
-		FirstEventHedge:       value.FirstEventHedge,
-		FirstEventHedgeModels: value.FirstEventHedgeModels,
-		FirstEventTimeout:     value.FirstEventTimeout,
-		ContinuationRewrite:   value.ContinuationRewrite,
-		ContinuationPrompt:    value.ContinuationPrompt,
+		AuthStates: value.AuthStates,
+		WAABackend: value.WAABackend,
 	}
 	overrides.Apply(&saved)
-	return saved.AuthStates == active.AuthStates && saved.Proxy == active.Proxy &&
-		saved.InitTimeout == active.InitTimeout && saved.RequestTimeout == active.RequestTimeout &&
-		slices.Equal(saved.UpstreamChannels, active.UpstreamChannels) &&
-		saved.WAABackend == active.WAABackend &&
-		saved.BuildNativeNonstream == active.BuildNativeNonstream &&
-		saved.YouTubeLinks == active.YouTubeLinks && saved.StripThoughtSignatures == active.StripThoughtSignatures && saved.FirstEventHedge == active.FirstEventHedge && saved.FirstEventHedgeModels == active.FirstEventHedgeModels && saved.FirstEventTimeout == active.FirstEventTimeout &&
-		saved.DiscoverHiddenModels == active.DiscoverHiddenModels &&
-		saved.ContinuationRewrite == active.ContinuationRewrite && saved.ContinuationPrompt == active.ContinuationPrompt
+	return saved.AuthStates == active.AuthStates && saved.WAABackend == active.WAABackend
 }
 
 var _ aistudio.Service = (*runtimeManager)(nil)

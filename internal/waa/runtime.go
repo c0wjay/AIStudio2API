@@ -84,10 +84,15 @@ type Runtime struct {
 	closeOnce   sync.Once
 	// idle 在最后一次操作 idleGCDelay 后执行普通 GC
 	idle *time.Timer
+	// longIdle 在最后一次操作 longIdleGCDelay 后执行收缩 GC，释放长期闲置账户的 JIT 代码与空闲堆内存
+	longIdle *time.Timer
 }
 
 // idleGCDelay 为 VM 最后一次操作后执行普通 GC 的空闲时长，普通 GC 回收空闲前的垃圾并保留 JIT 代码
 const idleGCDelay = 5 * time.Minute
+
+// longIdleGCDelay 为 VM 长时间无请求后执行收缩 GC 回收 JIT 代码与空闲内存的空闲时长
+var longIdleGCDelay = 30 * time.Minute
 
 // promptElements 在页面还没有提示词输入框时建出输入框与 Run 按钮
 const promptElements = `
@@ -150,7 +155,7 @@ const newChatElements = `
 // 焦点位置 prompt 为提示词输入框，result 为函数响应输入框，run、rerun 与 submit 为对应按钮
 // 元素矩形按官网新对话页的布局，取值按 Firefox 以单精度浮点返回
 const pointerScript = `((input, from, to, blurred, focused, rounds, types) => {` + promptElements + functionElements + settingsElements + newChatElements + `
-  const section = innerWidth - 520;
+  const section = Math.max(innerWidth - 520, 220);
   const box = Math.min(section, 1000);
   const left = 220 + (section - box) / 2;
   let turn = document.querySelector('ms-chat-turn');
@@ -167,8 +172,8 @@ const pointerScript = `((input, from, to, blurred, focused, rounds, types) => {`
   const y = innerHeight - 59;
   const button = [x, y, Math.fround(101.2), 32];
   const top = Math.min(197.5 + 212 * (rounds - 1), innerHeight - 307.5);
-  const icon = [Math.fround(left + 919 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
-  const rerunPoint = [Math.round(left + 927), Math.round(top - 3)];
+  const icon = [Math.fround(left + box - 81 + 25 / 60), Math.fround(top - 10.5 - 5 / 60), Math.fround(15 + 11 / 60), Math.fround(15 + 11 / 60)];
+  const rerunPoint = [Math.round(left + box - 73), Math.round(top - 3)];
   const form = document.querySelector('ms-function-call-chunk').querySelector('form');
   const field = form.querySelector('input');
   const send = form.querySelector('button');
@@ -178,14 +183,14 @@ const pointerScript = `((input, from, to, blurred, focused, rounds, types) => {`
     prompt: { target: textarea, point: [Math.round(left + box / 2), Math.round(innerHeight - 94.5)], nodes: [textarea, textarea.parentElement], rects: [[left + 25, innerHeight - 105, box - 50, 21], [left + 25, innerHeight - 105, box - 50, 36]] },
     run: { target: run.firstElementChild, point: [Math.round(x + Math.fround(101.2) / 2), y + 16], nodes: [run.firstElementChild, run, run.parentElement], rects: [[Math.fround(x + 45), y + 6, Math.fround(24.2), 20], button, button] },
     turn: { target: turn.firstElementChild, point: [Math.round(left + box / 2), Math.round(top + 62.75)], nodes: [turn], rects: [[left, top, box, 125.5]] },
-    rerun: { target: rerun.querySelector('path'), point: rerunPoint, nodes: [rerun.querySelector('path'), rerun.querySelector('g'), rerun.querySelector('svg'), rerun, rerun.parentElement], rects: [icon, icon, [left + 917, top - 13, 20, 20], [left + 911, top - 19, 32, 32], [left + 867, top - 23, 120, 40]] },
+    rerun: { target: rerun.querySelector('path'), point: rerunPoint, nodes: [rerun.querySelector('path'), rerun.querySelector('g'), rerun.querySelector('svg'), rerun, rerun.parentElement], rects: [icon, icon, [left + box - 83, top - 13, 20, 20], [left + box - 89, top - 19, 32, 32], [left + box - 133, top - 23, 120, 40]] },
     content: { target: turn.parentElement, point: rerunPoint, nodes: [turn.parentElement], rects: [[left, 88, box, top + 81.5]] },
     answer: { target: turn.firstElementChild, point: rerunPoint, nodes: [turn.firstElementChild, turn.parentElement], rects: [[left, 88, box, top + 81.5], [left, 88, box, top + 81.5]] },
     result: { target: field, point: [Math.round(left + 26 + (box - 120 - 1 / 3) / 2), Math.round(top + 247.5)], nodes: [field, field.parentElement, field.parentElement.parentElement, field.parentElement.parentElement.parentElement, form], rects: [fieldRect, fieldRect, fieldRect, [left + 26, top + 205.5, Math.fround(box - 120 - 1 / 3), 58], formRect] },
     submit: { target: send, point: [Math.round(left + box - 86 - 1 / 3 + (60 + 1 / 3) / 2), Math.round(top + 247.5)], nodes: [send, form], rects: [[Math.fround(left + box - 86 - 1 / 3), top + 231.5, Math.fround(60 + 1 / 3), 32], formRect] },
   };
   const column = innerWidth - 300;
-  for (const [name, rect] of [['selector', [column + 16, 92, 268, 36]], ['row', [innerWidth - 553, 256, 540, 50]], ['level', [column + 16, 300, 268, 40]], ['option', [column + 16, 330, 268, 48]], ['system', [column + 16, 184, 268, 48]], ['instructions', [innerWidth - 525, 356, 500, 300]], ['close', [innerWidth - 47, 13, 40, 40]], ['grounding', [innerWidth - 50, 549, 36, 20]], ['functions', [innerWidth - 50, 502, 36, 20]], ['edit', [innerWidth - 93, 497, 28, 28]], ['declarations', [innerWidth / 2 - 300, 110, 600, 320]], ['save', [innerWidth / 2 + 303, 618, 104, 36]], ['all', [innerWidth - 550, 117, 80, 36]]]) {
+  for (const [name, rect] of [['selector', [column + 16.8, 60, 268, 99]], ['row', [innerWidth - 553, 256, 540, 50]], ['level', [column + 24.8, 290, 252, 24]], ['option', [column + 16, 330, 268, 48]], ['system', [column + 16.8, 167, 268, 63]], ['instructions', [innerWidth - 525, 356, 500, 300]], ['close', [innerWidth - 47, 13, 40, 40]], ['grounding', [innerWidth - 50, 549, 36, 20]], ['functions', [innerWidth - 50, 502, 36, 20]], ['edit', [innerWidth - 104.2, 476, 51, 32]], ['declarations', [innerWidth / 2 - 300, 110, 600, 320]], ['save', [innerWidth / 2 + 303, 618, 104, 36]], ['all', [innerWidth - 550, 117, 80, 36]]]) {
     const node = settings(name);
     const target = node.firstElementChild ?? node;
     spots[name] = { target, point: [Math.round(rect[0] + rect[2] / 2), Math.round(rect[1] + rect[3] / 2)], nodes: target === node ? [node, settingsRoot] : [target, node, settingsRoot], rects: target === node ? [rect, [column, 0, 300, innerHeight]] : [rect, rect, [column, 0, 300, innerHeight]] };
@@ -220,21 +225,20 @@ type pointerStep struct {
 	to     string
 }
 
-// rerunHover 是把指针移到最后一轮中心到 Rerun 按钮出现、指针移到按钮上的间隔
-const rerunHover = time.Second
-
 // streamFrame 是 Firefox 在内容移动后为静止指针补发离开与进入事件的最小间隔，即 60 Hz 下的一帧
 const streamFrame = 16 * time.Millisecond
 
-// click 返回以可信指针移到 to、按账户节奏按下再抬起的各步
+// click 返回以可信指针移到 to、按账户节奏的单次采样按下再抬起的各步
 func (runtime *Runtime) click(to string) []pointerStep {
-	return []pointerStep{{0, "move", to}, {rhythm.Duration(runtime.rhythm.Press), "press", ""}, {rhythm.Duration(runtime.rhythm.Hold), "release", ""}}
+	step := runtime.rhythm.Sample()
+	return []pointerStep{{0, "move", to}, {rhythm.Duration(step.Press), "press", ""}, {rhythm.Duration(step.Hold), "release", ""}}
 }
 
 // rerunClick 返回把指针移到最后一轮中心、等 Rerun 按钮出现后以同样方式点击它的各步
 func (runtime *Runtime) rerunClick() []pointerStep {
+	step := runtime.rhythm.Sample()
 	steps := runtime.click("rerun")
-	steps[0].delay = rerunHover
+	steps[0].delay = rhythm.Duration(step.RerunHover)
 	return append([]pointerStep{{0, "move", "turn"}}, steps...)
 }
 
@@ -244,16 +248,14 @@ type keyStep struct {
 	types []string
 }
 
-// pasteLead 是焦点进入输入框到按下 Control 的间隔
-const pasteLead = 10 * time.Millisecond
-
-// pasteKeys 返回按账户节奏在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control，再按下 V 并粘贴，抬起 V，抬起 Control
+// pasteKeys 返回按账户节奏的单次采样在官网输入框按 Ctrl+V 粘贴的各组事件：按下 Control，再按下 V 并粘贴，抬起 V，抬起 Control
 func (runtime *Runtime) pasteKeys() []keyStep {
+	step := runtime.rhythm.Sample()
 	return []keyStep{
-		{pasteLead, []string{"keydown:Control"}},
-		{rhythm.Duration(runtime.rhythm.Control), []string{"keydown:v", "paste", "beforeinput", "input"}},
-		{rhythm.Duration(runtime.rhythm.Key), []string{"keyup:v"}},
-		{rhythm.Duration(runtime.rhythm.Release), []string{"keyup:Control"}},
+		{rhythm.Duration(step.PasteLead), []string{"keydown:Control"}},
+		{rhythm.Duration(step.Control), []string{"keydown:v", "paste", "beforeinput", "input"}},
+		{rhythm.Duration(step.Key), []string{"keyup:v"}},
+		{rhythm.Duration(step.Release), []string{"keyup:Control"}},
 	}
 }
 
@@ -307,6 +309,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		default:
 			return
 		}
+		from = ""
 		types = []string{"pointerover", "mouseover"}
 	case "stream":
 		switch from {
@@ -333,6 +336,7 @@ func (pointer *Pointer) events(step pointerStep, at time.Time) (from, to, blurre
 		types = []string{"pointerout", "pointerover", "mouseout", "mouseover"}
 	case "uncover":
 		to = step.to
+		from = ""
 		types = []string{"pointerover", "mouseover"}
 	}
 	pointer.at, pointer.focus = to, focused
@@ -438,19 +442,36 @@ func newRuntime(ctx context.Context, options Options, prelude string) (*Runtime,
 		}
 	}) {
 		loop.close()
+		<-loop.exited
 		return nil, errors.New("WAA 事件循环未启动")
 	}
 	select {
 	case err := <-ready:
 		if err != nil {
 			loop.close()
+			<-loop.exited
 			return nil, err
 		}
-		loop.postHost(runtime.agent.cx.GC)
+		// 启动就绪后在宿主空闲中先预热请求路径热接口，再执行保留 JIT 代码的普通 GC，不推进 VM 时钟也不占用空闲区间
+		loop.postHost(func() {
+			if runtime.agent.warm != 0 {
+				warm := runtime.agent.warm
+				runtime.agent.warm = 0
+				if value, err := runtime.agent.cx.Call(warm, 0); err == nil {
+					runtime.agent.cx.ReleaseValue(value)
+				} else {
+					runtime.agent.release(err)
+				}
+				runtime.agent.cx.Release(warm)
+			}
+			runtime.agent.cx.GC()
+		})
 		runtime.idle = time.AfterFunc(idleGCDelay, func() { loop.postHost(runtime.agent.cx.GC) })
+		runtime.longIdle = time.AfterFunc(longIdleGCDelay, func() { loop.postHost(runtime.agent.cx.ShrinkGC) })
 		return runtime, nil
 	case <-ctx.Done():
 		loop.close()
+		<-loop.exited
 		return nil, ctx.Err()
 	}
 }
@@ -500,10 +521,6 @@ func (runtime *Runtime) start(options Options, sourceName, prelude string, compl
 	value, err := state.evaluate(top.global, options.Interpreter, sourceName)
 	if err != nil {
 		return fmt.Errorf("执行 WAA 解释器: %w", err)
-	}
-	cx.ReleaseValue(value)
-	if value, err = state.invoke(top.order, 0); err != nil {
-		return fmt.Errorf("排列 WAA 顶层全局键: %w", err)
 	}
 	cx.ReleaseValue(value)
 	object, err := handleOf(cx.Get(top.global, options.Challenge.GlobalName))
@@ -1043,6 +1060,7 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	locked := time.Now()
 	prooftime.Observe(ctx, prooftime.Lock, locked.Sub(lockStarted))
 	defer runtime.idle.Reset(idleGCDelay)
+	defer runtime.longIdle.Reset(longIdleGCDelay)
 	defer runtime.loop.post(func() {
 		if value, err := runtime.agent.invoke(runtime.clear, 0); err == nil {
 			runtime.agent.cx.ReleaseValue(value)
@@ -1054,7 +1072,7 @@ func (runtime *Runtime) proof(ctx context.Context, digest string, prompt string,
 	var delay time.Duration
 	if click != nil {
 		tail = runtime.pointerActions(click)
-		delay = rhythm.Duration(runtime.rhythm.Proof)
+		delay = rhythm.Duration(runtime.rhythm.Sample().Proof)
 	}
 	result := make(chan snapshotResult, 1)
 	var computeStarted time.Time
@@ -1165,11 +1183,40 @@ func (runtime *Runtime) Activate(ctx context.Context) error {
 	}
 }
 
+// SetLocalStorage 把页面外部写入的 localStorage 键值同步到当前活跃 VM 的顶层 Realm
+func (runtime *Runtime) SetLocalStorage(ctx context.Context, key, value string) error {
+	keyJSON, _ := json.Marshal(key)
+	valJSON, _ := json.Marshal(value)
+	script := `localStorage.setItem(` + string(keyJSON) + `,` + string(valJSON) + `); 'ok'`
+	done := make(chan error, 1)
+	if !runtime.loop.post(func() {
+		value, err := runtime.agent.evaluate(runtime.agent.top.global, script, hostScriptName)
+		if err != nil {
+			runtime.agent.release(err)
+			done <- err
+			return
+		}
+		runtime.agent.cx.ReleaseValue(value)
+		done <- nil
+	}) {
+		return errors.New("WAA runtime 已关闭")
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-runtime.loop.done:
+		return errors.New("WAA runtime 已关闭")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // RefreshSnapshot 生成官网刷新 Waa/Create 时携带的无绑定 snapshot，与取 proof 一样从官网取 proof 耗时中抽值并排进此前的空闲区间
 func (runtime *Runtime) RefreshSnapshot(ctx context.Context) (string, error) {
 	runtime.operationMu.Lock()
 	defer runtime.operationMu.Unlock()
 	defer runtime.idle.Reset(idleGCDelay)
+	defer runtime.longIdle.Reset(longIdleGCDelay)
 	result := make(chan snapshotResult, 1)
 	cost := newProofCost()
 	if err := runtime.perform(ctx, []action{{span: cost, pace: proofPace(cost), run: func() error {
@@ -1250,7 +1297,12 @@ func (runtime *Runtime) TakeMetrics(ctx context.Context) ([]BotGuardMetric, erro
 // Close 结束 VM 生命周期并停止事件循环，关闭超时时中断仍在执行的脚本
 func (runtime *Runtime) Close() {
 	runtime.closeOnce.Do(func() {
-		runtime.idle.Stop()
+		if runtime.idle != nil {
+			runtime.idle.Stop()
+		}
+		if runtime.longIdle != nil {
+			runtime.longIdle.Stop()
+		}
 		if runtime.shutdown != 0 {
 			done := make(chan struct{})
 			if runtime.loop.post(func() {

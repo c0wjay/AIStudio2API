@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	// nativewebp 为 image.Decode 注册 WebP 解码器
-	_ "github.com/HugoSmits86/nativewebp"
+	// x/image/webp 为 image.Decode 注册 WebP 解码器
+	_ "golang.org/x/image/webp"
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/imagecodec"
 	jpegdecode "github.com/Mag1cFall/AIStudio2API/internal/imagecodec/jpeg"
@@ -233,8 +233,8 @@ func (s *server) generateImages(ctx context.Context, request aistudio.GenerateRe
 		images.settle(ctx)
 		return nil, err
 	}
-	results, err := images.run(func(_ int, events <-chan aistudio.Event) (generationResult, error) {
-		return consumeEvents(images.ctx, events)
+	results, err := images.run(func(_ int, stream eventStream) (generationResult, error) {
+		return collectStreamEvents(images.ctx, stream, nil, false)
 	})
 	images.settle(ctx)
 	images.record(ctx, results)
@@ -507,7 +507,7 @@ func (s *server) handleOpenAISpeech(w http.ResponseWriter, r *http.Request) {
 	if style != "" {
 		part.SpeechMetadata = &aistudio.SpeechMetadata{Style: style}
 	}
-	events, err := s.service.Generate(r.Context(), aistudio.GenerateRequest{
+	events, err := s.generate(r.Context(), aistudio.GenerateRequest{
 		ID:    newID("speech"),
 		Unary: streamFormat != "sse",
 		Model: request.Model,
@@ -820,16 +820,13 @@ func normalizeImagePayload(mimeType string, data []byte) (string, []byte) {
 	return mimeType, data
 }
 
-// maxGIFCanvasPixels 是 GIF 首帧转换允许的最大逻辑画布像素数
-const maxGIFCanvasPixels = 64_000_000
-
-// decodeGIFFrame 解码 GIF 的首帧与逻辑画布配置，画布宽或高为 0 或像素数超过 maxGIFCanvasPixels 时返回 false
+// decodeGIFFrame 解码 GIF 的首帧与逻辑画布配置
 func decodeGIFFrame(data []byte) (*image.Paletted, image.Config, bool) {
-	config, err := gif.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width) > maxGIFCanvasPixels/int64(config.Height) {
+	img, err := gif.Decode(bytes.NewReader(data))
+	if err != nil {
 		return nil, image.Config{}, false
 	}
-	img, err := gif.Decode(bytes.NewReader(data))
+	config, err := gif.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, image.Config{}, false
 	}

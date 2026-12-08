@@ -52,6 +52,10 @@ export interface Account {
   verification_required?: boolean
   // device_bound_session 表示账户会话带 __Secure-1PSIDRTS 且缺少本地与远程续签材料，约 2 小时内失效
   device_bound_session?: boolean
+  // migrated_models 是账户目录中被 Google 迁移到任务接口的模型 ID
+  migrated_models?: string[]
+  // callable_models 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
+  callable_models: string[]
 }
 
 // AccountExit 是一个账户出口代理的公网 IP 与按 IP 定位的国家，proxy 为空时是直连，查询失败时 error 为原因
@@ -236,6 +240,10 @@ export interface UpdateStatus {
   published_at?: string
   checked_at?: string
   error?: string
+  // error_kind 在 GitHub 限流导致检查失败时为 rate_limited，其余失败时省略
+  error_kind?: 'rate_limited'
+  // retry_at 是检查失败后服务端预计恢复并重新检查的时刻，只在 error 非空时出现
+  retry_at?: string
   updating: boolean
   progress?: UpdateProgress
   // log_dir 是服务日志目录的绝对路径
@@ -244,7 +252,7 @@ export interface UpdateStatus {
 
 // UpdateProgress 是进行中的在线更新的阶段与发行包的已下载和总字节数，总字节数未知时为 0
 export interface UpdateProgress {
-  stage: 'download' | 'verify' | 'install' | 'restart'
+  stage: 'download' | 'install' | 'restart'
   downloaded: number
   total: number
 }
@@ -373,6 +381,8 @@ export interface Model {
   capabilities?: Record<string, boolean>
   capability_options?: Record<string, string[]>
   voice_details?: VoiceDetail[]
+  // default_voice 是 Live 模型默认选中的音色，实时翻译模型默认不选
+  default_voice?: string
   languages?: Language[]
   access_modes?: number[]
   paid?: boolean
@@ -381,6 +391,8 @@ export interface Model {
   // agent_model 是 agent 默认使用的模型 ID
   agent_model?: string
   channels?: UpstreamChannel[]
+  // unavailable 是本服务调用不了模型的原因：只对付费 API key 开放，或上游没有提供任何方法；调用得了时没有
+  unavailable?: 'paid_api_key' | 'no_methods'
 }
 
 export type ThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'EXTRA_HIGH'
@@ -469,9 +481,10 @@ export interface ServiceConfig {
   active_listen_addr: string
   reserved_listen_addr: string
   active_preview_listen_addr: string
-  active_proxy_api_key: string
   management_restart_required: boolean
   service_restart_required: boolean
+  // active_requests 是保存时生成服务进行中的请求数
+  active_requests: number
   proxy: string
   active_proxy: string
   proxy_pool: ProxyPoolEntry[]
@@ -482,6 +495,10 @@ export interface ServiceConfig {
   warm_startup_concurrency: number
   per_account_concurrency: number
   max_account_switches: number
+  // account_switch_interval 是同一请求换号前从上一次失败起等待的秒数，off 为不等待
+  account_switch_interval: string
+  // max_quota_switches 是同一请求因额度用尽换号的次数上限，off 为不限
+  max_quota_switches: string
   routing_strategy: 'round-robin' | 'fill-first'
   account_order: string
   upstream_channels: UpstreamChannel[]
@@ -492,6 +509,14 @@ export interface ServiceConfig {
   waa_backend: 'camoufox' | 'spidermonkey'
   media_output: 'inline' | 'url'
   media_base_url: string
+  build_chat_models: boolean
+  build_chat_protocol: 'auto' | 'agency' | 'legacy'
+  // hide_models 是逗号分隔、不在公开 API 中提供的目录模型 ID
+  hide_models: string
+  // generate_content_accounts 是逗号分隔、被迁移到任务接口的模型改走 GenerateContent 的账户 ID
+  generate_content_accounts: string
+  // sillytavern_api_keys 是逗号分隔、For SillyTavern 各项生效的 API key，为空时对全部 key 生效
+  sillytavern_api_keys: string
   environment: string[]
   invalid: InvalidConfigValue[]
 }
@@ -503,7 +528,7 @@ export interface InvalidConfigValue {
   reason: string
 }
 
-export type UsageDimension = 'model' | 'account' | 'channel' | 'protocol' | 'state'
+export type UsageDimension = 'model' | 'account' | 'channel' | 'protocol' | 'state' | 'api_key'
 
 export type UsageFilters = Partial<Record<UsageDimension, string[]>>
 
@@ -562,6 +587,7 @@ export interface UsageReport {
   previous: UsageStats
   cost: number
   previous_cost: number
+  api_key_cost: Record<string, number>
   unpriced_models: string[]
   recent: { minutes: number; requests: number; tokens: number }
   buckets: UsageBucket[]
@@ -594,6 +620,7 @@ export interface UsageRecord {
   model: string
   account: string
   channel: string
+  api_key: string
   status: number
   state: string
   duration_ms: number

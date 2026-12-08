@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
+	"github.com/Mag1cFall/AIStudio2API/internal/i18n"
+	"github.com/Mag1cFall/AIStudio2API/internal/webui"
 )
 
 // AdminService 定义管理端需要的权威状态能力
@@ -33,6 +36,7 @@ type AdminService interface {
 	RefreshAccount(context.Context, string) (AdminAccountRefresh, error)
 	StartService(context.Context) (AdminStatus, error)
 	StopService(context.Context) (AdminStatus, error)
+	RestartService(context.Context) (AdminStatus, error)
 	DownloadCamoufox(context.Context) (AdminStatus, error)
 	ClearLogs(context.Context) error
 	RuntimeConfig(context.Context) (RuntimeConfig, error)
@@ -102,30 +106,33 @@ type LogStage struct {
 
 // RequestLog 保存可关联的请求状态、用量与诊断字段
 type RequestLog struct {
-	ID              string                 `json:"id"`
-	State           string                 `json:"state"`
-	StartedAt       time.Time              `json:"started_at,omitzero"`
-	Model           string                 `json:"model,omitempty"`
-	Method          string                 `json:"method,omitempty"`
-	Path            string                 `json:"path,omitempty"`
-	Status          int                    `json:"status,omitempty"`
-	DurationMS      float64                `json:"duration_ms,omitempty"`
-	Usage           *RequestLogUsage       `json:"usage,omitempty"`
-	ToolCalls       int                    `json:"tool_calls,omitempty"`
-	FinishReason    string                 `json:"finish_reason,omitempty"`
-	Error           string                 `json:"error,omitempty"`
-	InputMessages   int                    `json:"input_messages,omitempty"`
-	InputTextChars  int                    `json:"input_text_chars,omitempty"`
-	InputMedia      int                    `json:"input_media,omitempty"`
-	InputMediaBytes int64                  `json:"input_media_bytes,omitempty"`
-	InputFiles      int                    `json:"input_files,omitempty"`
-	Parameters      map[string]string      `json:"parameters,omitempty"`
-	FirstEventMS    float64                `json:"first_event_ms,omitempty"`
-	QueueMS         float64                `json:"queue_ms,omitempty"`
-	ProofMS         float64                `json:"proof_ms,omitempty"`
-	ProofPhases     *RequestLogProofPhases `json:"proof_phases,omitempty"`
-	UpstreamBytes   int64                  `json:"upstream_bytes,omitempty"`
-	Channel         string                 `json:"channel,omitempty"`
+	ID                     string                 `json:"id"`
+	State                  string                 `json:"state"`
+	StartedAt              time.Time              `json:"started_at,omitzero"`
+	Model                  string                 `json:"model,omitempty"`
+	Method                 string                 `json:"method,omitempty"`
+	Path                   string                 `json:"path,omitempty"`
+	Status                 int                    `json:"status,omitempty"`
+	DurationMS             float64                `json:"duration_ms,omitempty"`
+	Usage                  *RequestLogUsage       `json:"usage,omitempty"`
+	ToolCalls              int                    `json:"tool_calls,omitempty"`
+	ReplyTool              bool                   `json:"reply_tool,omitempty"`
+	ReplyToolCalls         *int                   `json:"reply_tool_calls,omitempty"`
+	ReplyToolContinuations *int                   `json:"reply_tool_continuations,omitempty"`
+	FinishReason           string                 `json:"finish_reason,omitempty"`
+	Error                  string                 `json:"error,omitempty"`
+	InputMessages          int                    `json:"input_messages,omitempty"`
+	InputTextChars         int                    `json:"input_text_chars,omitempty"`
+	InputMedia             int                    `json:"input_media,omitempty"`
+	InputMediaBytes        int64                  `json:"input_media_bytes,omitempty"`
+	InputFiles             int                    `json:"input_files,omitempty"`
+	Parameters             map[string]string      `json:"parameters,omitempty"`
+	FirstEventMS           float64                `json:"first_event_ms,omitempty"`
+	QueueMS                float64                `json:"queue_ms,omitempty"`
+	ProofMS                float64                `json:"proof_ms,omitempty"`
+	ProofPhases            *RequestLogProofPhases `json:"proof_phases,omitempty"`
+	UpstreamBytes          int64                  `json:"upstream_bytes,omitempty"`
+	Channel                string                 `json:"channel,omitempty"`
 }
 
 // RequestLogProofPhases 是请求日志中生成 WAA proof 的分项，SettingsSkipped 是空闲不够而没有做的运行设置步数
@@ -147,37 +154,43 @@ type RequestLogUsage struct {
 
 // AccessLog 表示一次公开 API 请求的最终访问记录
 type AccessLog struct {
-	Status          int
-	Latency         time.Duration
-	FirstEvent      time.Duration
-	FirstOutput     int64
-	TrailingError   string
-	QueueWait       time.Duration
-	Proof           ProofTiming
-	UpstreamBytes   int64
-	Usage           *aistudio.Usage
-	ToolCalls       int
-	InputMessages   int
-	InputTextChars  int
-	InputMedia      int
-	InputMediaBytes int64
-	InputFiles      int
-	Temperature     string
-	TopP            string
-	Thinking        string
-	MaxOutputTokens string
-	RequestID       string
-	Method          string
-	Path            string
-	Model           string
-	Account         string
-	Channel         string
-	FinishReason    string
-	Error           string
-	Canceled        bool
-	Generation      bool
-	Attempts        []RequestAttempt
-	Authorized      bool
+	Status                 int
+	Latency                time.Duration
+	FirstEvent             time.Duration
+	FirstOutput            int64
+	TrailingError          string
+	QueueWait              time.Duration
+	Proof                  ProofTiming
+	UpstreamBytes          int64
+	Usage                  *aistudio.Usage
+	ToolCalls              int
+	ReplyTool              bool
+	ReplyToolCalls         int
+	ReplyToolContinuations int
+	InputMessages          int
+	InputTextChars         int
+	InputMedia             int
+	InputMediaBytes        int64
+	InputFiles             int
+	Temperature            string
+	TopP                   string
+	Thinking               string
+	MaxOutputTokens        string
+	RequestID              string
+	Method                 string
+	Path                   string
+	Model                  string
+	Account                string
+	Channel                string
+	FinishReason           string
+	Error                  string
+	Canceled               bool
+	Generation             bool
+	Attempts               []RequestAttempt
+	UpstreamCalls          []UpstreamCall
+	Authorized             bool
+	// APIKey 是请求所用 API key 的标识，没有配置 key 时为空
+	APIKey string
 }
 
 // AdminAccountCounts 表示账户状态计数
@@ -226,6 +239,10 @@ type AdminAccount struct {
 	VerificationRequired bool `json:"verification_required,omitempty"`
 	// DeviceBoundSession 表示账户会话带 __Secure-1PSIDRTS 且缺少本地与远程续签材料，约 2 小时内失效
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// MigratedModels 是账户目录中被 Google 迁移到任务接口的模型 ID，没有时省略
+	MigratedModels []string `json:"migrated_models,omitempty"`
+	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，不看账户的启用、状态与冷却
+	CallableModels []string `json:"callable_models"`
 }
 
 // AccountExit 表示一个账户出口代理的公网 IP 与按 IP 定位的国家、时区和语言，Proxy 为空时是直连，查询失败时 Error 为原因
@@ -370,9 +387,9 @@ type RuntimeConfig struct {
 	ReservedListenAddr        string               `json:"reserved_listen_addr"`
 	PreviewListenAddr         string               `json:"preview_listen_addr"`
 	ActivePreviewListenAddr   string               `json:"active_preview_listen_addr"`
-	ActiveAPIKey              string               `json:"active_proxy_api_key"`
 	ManagementRestartRequired bool                 `json:"management_restart_required"`
 	ServiceRestartRequired    bool                 `json:"service_restart_required"`
+	ActiveRequests            int                  `json:"active_requests"`
 	Proxy                     string               `json:"proxy"`
 	ActiveProxy               string               `json:"active_proxy"`
 	ProxyPool                 []AdminProxy         `json:"proxy_pool"`
@@ -385,6 +402,8 @@ type RuntimeConfig struct {
 	RoutingStrategy           string               `json:"routing_strategy"`
 	AccountOrder              string               `json:"account_order"`
 	MaxAccountSwitches        int                  `json:"max_account_switches"`
+	AccountSwitchInterval     string               `json:"account_switch_interval"`
+	MaxQuotaSwitches          string               `json:"max_quota_switches"`
 	UpstreamChannels          []string             `json:"upstream_channels"`
 	ModelMapping              string               `json:"model_mapping"`
 	ModelChannels             string               `json:"model_channels"`
@@ -393,6 +412,11 @@ type RuntimeConfig struct {
 	WAABackend                string               `json:"waa_backend"`
 	MediaOutput               string               `json:"media_output"`
 	MediaBaseURL              string               `json:"media_base_url"`
+	BuildChatModels           bool                 `json:"build_chat_models"`
+	BuildChatProtocol         string               `json:"build_chat_protocol"`
+	HideModels                string               `json:"hide_models"`
+	GenerateContentAccounts   string               `json:"generate_content_accounts"`
+	SillyTavernAPIKeys        string               `json:"sillytavern_api_keys"`
 	Environment               []string             `json:"environment"`
 	Invalid                   []InvalidConfigValue `json:"invalid"`
 }
@@ -455,6 +479,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/accounts/refresh", s.handleRefreshAccounts)
 	mux.HandleFunc("POST /api/control/start", s.handleStartService)
 	mux.HandleFunc("POST /api/control/stop", s.handleStopService)
+	mux.HandleFunc("POST /api/control/restart", s.handleRestartService)
 	mux.HandleFunc("POST /api/camoufox/download", s.handleDownloadCamoufox)
 	mux.HandleFunc("DELETE /api/logs", s.handleClearLogs)
 	mux.HandleFunc("GET /api/config", s.handleRuntimeConfig)
@@ -653,6 +678,15 @@ func (s *server) handleStopService(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (s *server) handleRestartService(w http.ResponseWriter, r *http.Request) {
+	status, err := s.config.Admin.RestartService(r.Context())
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
 func (s *server) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	if err := s.config.Admin.ClearLogs(r.Context()); err != nil {
 		writeAdminUpstreamError(w, err)
@@ -681,11 +715,16 @@ func (s *server) handleUpdateRuntimeConfig(w http.ResponseWriter, r *http.Reques
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if err := s.adminAuth.ValidateConfigUpdate(r, config.AdminAuthEnabled); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_config", err.Error())
+		return
+	}
 	updated, err := s.config.Admin.UpdateRuntimeConfig(r.Context(), config)
 	if err != nil {
 		writeAdminUpstreamError(w, err)
 		return
 	}
+	s.adminAuth.ApplyConfig(updated.AdminAuthEnabled, updated.AdminUsername, updated.SavedAdminPassword, w, r)
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -757,4 +796,39 @@ func writeAdminUpstreamError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeAdminError(w, statusFromError(err), codeFromError(err, "upstream_error"), err.Error())
+}
+
+// handleI18nMessages 只读返回指定语言的服务文案翻译表，接受 gzip 时直接透传内嵌压缩字节
+func (s *server) handleI18nMessages(w http.ResponseWriter, r *http.Request) {
+	locale := r.PathValue("locale")
+	header := w.Header()
+	header.Set("Cache-Control", "no-store")
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	if locale == i18n.Source {
+		header.Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{}"))
+		return
+	}
+	gz, ok := i18n.MessagesGzip(locale)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	header.Add("Vary", "Accept-Encoding")
+	if webui.AcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		header.Set("Content-Encoding", "gzip")
+		header.Set("Content-Length", strconv.Itoa(len(gz)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gz)
+		return
+	}
+	raw, ok := i18n.Messages(locale)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	header.Set("Content-Length", strconv.Itoa(len(raw)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }

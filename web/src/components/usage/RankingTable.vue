@@ -21,6 +21,8 @@ type Pairs = UsagePair[]
 const props = defineProps<{
   report: UsageReport
   loadPairs: (dimension: Breakdown, key: string) => Promise<Pairs>
+  // apiKeys 表示列出 API key 标签页
+  apiKeys: boolean
 }>()
 const emit = defineEmits<{
   filter: [dimension: UsageDimension, key: string]
@@ -30,16 +32,22 @@ const emit = defineEmits<{
 const { t, errorText } = useI18n()
 const { compact, integer, duration, percent, dimensionLabel } = useUsageFormat()
 const id = useId()
-const tabs: Tab[] = ['account', 'model', 'channel', 'protocol', 'state', 'status']
-const tab = ref<Tab>(
-  readPreference('usage.rankingTab', 'account', (value) => tabs.includes(value as Tab)),
+const allTabs: Tab[] = ['account', 'model', 'channel', 'protocol', 'state', 'api_key', 'status']
+const tabs = computed(() => allTabs.filter((item) => item !== 'api_key' || props.apiKeys))
+const chosen = ref<Tab>(
+  readPreference('usage.rankingTab', 'account', (value) => allTabs.includes(value as Tab)),
 )
+// tab 是显示的标签页，记住的 API key 标签页不可用时显示账户
+const tab = computed<Tab>({
+  get: () => (tabs.value.includes(chosen.value) ? chosen.value : 'account'),
+  set: (value) => (chosen.value = value),
+})
 const sort = ref<{ key: SortKey; descending: boolean }>({ key: 'requests', descending: true })
 const expanded = ref(new Set<string>())
 // shown 是显示组合明细的行：展开的行与正在收起的行，收起过渡结束后移除
 const shown = ref(new Set<string>())
-watch(tab, (value) => {
-  writePreference('usage.rankingTab', value)
+watch(chosen, (value) => writePreference('usage.rankingTab', value))
+watch(tab, () => {
   expanded.value = new Set()
   shown.value = new Set()
 })
@@ -167,6 +175,14 @@ function hideRow(key: string): void {
   shown.value = next
 }
 
+// selectTabByKey 用左右方向键切换维度标签，并把键盘焦点同步到新选中的标签
+function selectTabByKey(current: Tab, step: 1 | -1): void {
+  const list = tabs.value
+  const next = list[(list.indexOf(current) + step + list.length) % list.length]!
+  tab.value = next
+  document.getElementById(`${id}-tab-${next}`)?.focus()
+}
+
 // applyFilter 把行取值加入筛选；状态码行筛选请求记录
 function applyFilter(key: string): void {
   if (tab.value === 'status') emit('status', key)
@@ -210,8 +226,8 @@ function childCells(stats: UsageStats): { key: string; text: string; tone?: stri
               : 'border-transparent text-gray-400 hover:text-gray-200'
           "
           @click="tab = item"
-          @keydown.right.prevent="tab = tabs[(tabs.indexOf(item) + 1) % tabs.length]!"
-          @keydown.left.prevent="tab = tabs[(tabs.indexOf(item) + tabs.length - 1) % tabs.length]!"
+          @keydown.right.prevent="selectTabByKey(item, 1)"
+          @keydown.left.prevent="selectTabByKey(item, -1)"
         >
           {{ t(`usage.dimension.${item}`) }}
           <span class="ml-1 text-gray-500 tabular-nums">{{ report.groups[item].length }}</span>

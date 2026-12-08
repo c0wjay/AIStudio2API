@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -66,6 +65,7 @@ type BidiSession struct {
 	mode                BidiMode
 	buildPath           string
 	modelAccessScope    string
+	capabilities        map[string]bool
 	accountID           string
 	modelAccessObserver func()
 	headerMu            sync.RWMutex
@@ -145,47 +145,48 @@ func (s *PooledService) OpenBidi(ctx context.Context, request BidiRequest) (*Bid
 		}
 		lease, owned, err := resolveAccountLease(ctx, s.pool, selection)
 		if err != nil {
-			if requestErr != nil && errors.Is(err, ErrNoEligibleAccount) {
+			if requestErr != nil && NoMoreEligibleAccounts(err) {
 				return nil, requestErr
 			}
 			return nil, err
 		}
 		request.AccountID = lease.Account().ID
+		var session *BidiSession
 		if lease.Channel() == ChannelPlayground {
-			entry, err := s.client.modelEntry(ctx, request.AccountID, modelID)
-			if err != nil {
+			entry, entryErr := s.client.modelEntry(ctx, request.AccountID, modelID)
+			if entryErr != nil {
 				if owned {
-					err = errors.Join(err, lease.Release())
+					entryErr = errors.Join(entryErr, lease.Release())
 				}
-				return nil, err
+				return nil, entryErr
 			}
 			request.generationDefaults = entry.defaults
+			request.defaultVoice = entry.model.DefaultVoice
+			request.capabilities = entry.model.Capabilities
 			if request.Mode == BidiModeLive {
 				request.variant = bidiVariantFor(entry.model)
 			}
-			if err := s.client.EnsureDisclaimerAcknowledged(ContextWithAccountLease(ctx, lease), request.AccountID, request.Mode); err != nil {
-				if owned {
-					err = errors.Join(err, lease.Release())
+			err = s.client.EnsureDisclaimerAcknowledged(ContextWithAccountLease(ctx, lease), request.AccountID, request.Mode)
+		}
+		if err == nil {
+			runtime := RequestContext{}
+			if s.client.contextProvider != nil {
+				var runtimeErr error
+				runtime, runtimeErr = s.client.contextProvider.RequestContext(ctx, request.AccountID)
+				if runtimeErr != nil {
+					if owned {
+						runtimeErr = errors.Join(runtimeErr, lease.Release())
+					}
+					return nil, fmt.Errorf("读取 AI Studio bidi 请求上下文: %w", runtimeErr)
 				}
-				return nil, err
 			}
-		}
-		runtime := RequestContext{}
-		if s.client.contextProvider != nil {
-			runtime, err = s.client.contextProvider.RequestContext(ctx, request.AccountID)
-			if err != nil {
-				if owned {
-					err = errors.Join(err, lease.Release())
-				}
-				return nil, fmt.Errorf("读取 AI Studio bidi 请求上下文: %w", err)
+			var release func() error
+			if owned {
+				release = lease.Release
 			}
+			attemptCtx := ContextWithAccountLease(ctx, lease)
+			session, err = transport.OpenBidiProtected(attemptCtx, request, runtime, lease, release)
 		}
-		var release func() error
-		if owned {
-			release = lease.Release
-		}
-		attemptCtx := ContextWithAccountLease(ctx, lease)
-		session, err := transport.OpenBidiProtected(attemptCtx, request, runtime, lease, release)
 		if err == nil {
 			if stateErr := lease.MarkAuthenticationValid(); stateErr != nil {
 				slog.Error("Bidi 账户认证状态保存失败", "account", request.AccountID, "error", stateErr)
@@ -336,6 +337,55 @@ func (s *BidiSession) SendToolResponses(ctx context.Context, results []FunctionR
 	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
 }
 
+// SendClientContent 发送官网 clientContent 帧
+func (s *BidiSession) SendClientContent(ctx context.Context, turns []BidiTurn, turnComplete bool) error {
+	body, proofAt, binding, err := s.liveFrame(
+		func() ([]byte, int, string, error) { return EncodeBidiClientContentRequest(turns, turnComplete) },
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+	page, hasMedia := bidiTurnsPagePrompt(turns)
+	return s.sendProtectedPage(
+		ctx, body, proofAt, binding, page,
+		turnComplete && s.modelAccessScope != "" && (hasMedia || s.mode == BidiModeRobotics || s.modelAccessScope == s.model), true,
+	)
+}
+
+// bidiTurnsPagePrompt 返回 clientContent 中文本片段的空格拼接与是否含内联媒体，避免把 Base64 写入页面提示词
+func bidiTurnsPagePrompt(turns []BidiTurn) (string, bool) {
+	var texts []string
+	hasMedia := false
+	for _, turn := range turns {
+		for _, part := range turn.Parts {
+			if part.InlineData != nil {
+				hasMedia = true
+				continue
+			}
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, " "), hasMedia
+}
+
+// SendContextUpdate 发送官网 contextUpdate 帧，系统指令与工具的更新分别需要目录能力码 100 与 101
+func (s *BidiSession) SendContextUpdate(ctx context.Context, update BidiContextUpdate) error {
+	body, proofAt, binding, err := s.liveFrame(func() ([]byte, int, string, error) {
+		if update.SystemInstruction != nil && !s.capabilities["capability_code_100"] {
+			return nil, 0, "", fmt.Errorf("%w: 模型 %s 不支持 %s", ErrInvalidArgument, s.model, "context_update.system_instruction")
+		}
+		if update.UpdateTools && !s.capabilities["capability_code_101"] {
+			return nil, 0, "", fmt.Errorf("%w: 模型 %s 不支持 %s", ErrInvalidArgument, s.model, "context_update.tools")
+		}
+		return EncodeBidiContextUpdateRequest(update)
+	}, nil)
+	if err != nil {
+		return err
+	}
+	return s.sendProtected(ctx, body, proofAt, binding, "", false, true)
+}
+
 // Close 取消网络读取并等待账户租约释放
 func (s *BidiSession) Close() error {
 	s.closeOnce.Do(func() {
@@ -410,12 +460,12 @@ func (t *WorkerProtectedTransport) OpenBidiProtected(
 		return nil, err
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
-	setupCtx, cancelSetup := context.WithTimeout(ctx, t.setupTimeout)
+	setupCtx, cancelSetup := context.WithTimeout(ctx, time.Duration(t.setupTimeout.Load()))
 	defer cancelSetup()
 	session := &BidiSession{
 		ctx: requestCtx, cancel: cancel, lease: lease, release: release, worker: worker, client: client,
 		headers: webChannelHeaders(protocolHeaders), model: strings.TrimPrefix(strings.TrimSpace(request.Model), "models/"),
-		mode: request.Mode, buildPath: buildPath, modelAccessScope: strings.TrimSpace(request.ModelAccessScope),
+		mode: request.Mode, buildPath: buildPath, modelAccessScope: strings.TrimSpace(request.ModelAccessScope), capabilities: request.capabilities,
 		modelAccessObserver: request.ObserveModelAccessChange,
 		accountID:           lease.Account().ID, rid: newWebChannelRID(), latestResumptionToken: strings.TrimSpace(request.SessionToken),
 		events: make(chan BidiEvent, 32), wireEvents: make(chan BidiEvent, 32),
@@ -550,16 +600,20 @@ func (s *BidiSession) handshake(ctx context.Context, protocolHeaders http.Header
 
 // sendProtected 为客户端消息在 proofAt 处写入 fresh proof 后排入前向通道，页面提示词在 Playground 为 binding，在 Build 为消息中的用户文本 text
 func (s *BidiSession) sendProtected(ctx context.Context, body []byte, proofAt int, binding string, text string, qualifies bool, wait bool) error {
+	page := binding
+	if s.buildPath != "" {
+		page = text
+	}
+	return s.sendProtectedPage(ctx, body, proofAt, binding, page, qualifies, wait)
+}
+
+func (s *BidiSession) sendProtectedPage(ctx context.Context, body []byte, proofAt int, binding string, page string, qualifies bool, wait bool) error {
 	requestCtx, cancel := context.WithCancel(ctx)
 	stopSession := context.AfterFunc(s.ctx, cancel)
 	defer func() {
 		stopSession()
 		cancel()
 	}()
-	page := binding
-	if s.buildPath != "" {
-		page = text
-	}
 	prepared, err := s.worker.Prepare(requestCtx, ProtectedRequest{
 		URL: s.webChannelURL(), Headers: http.Header{"Content-Type": []string{JSONProtobufContentType}},
 		Body: body, ProofAt: proofAt, Prompt: binding, PagePrompt: page,
@@ -726,9 +780,13 @@ func (s *BidiSession) postBatch(ctx context.Context, batch []bidiOutgoing) (resu
 }
 
 func (s *BidiSession) runBackchannel(ready chan<- error) {
+	established := false
 	readyOnce := sync.Once{}
 	reportReady := func(err error) {
 		readyOnce.Do(func() {
+			if err == nil {
+				established = true
+			}
 			ready <- err
 			close(ready)
 		})
@@ -764,7 +822,6 @@ func (s *BidiSession) runBackchannel(ready chan<- error) {
 	}()
 	first := true
 	for s.ctx.Err() == nil {
-		opening := first
 		_, err := s.readBackchannel(first, reportReady)
 		first = false
 		if err != nil {
@@ -776,7 +833,7 @@ func (s *BidiSession) runBackchannel(ready chan<- error) {
 				return
 			}
 			var networkErr *bidiBackchannelNetworkError
-			if !opening && errors.As(err, &networkErr) {
+			if established && errors.As(err, &networkErr) {
 				timer := time.NewTimer(250 * time.Millisecond)
 				select {
 				case <-timer.C:
@@ -836,25 +893,30 @@ func (s *BidiSession) readBackchannel(first bool, ready func(error)) (int, error
 		ready(nil)
 	}
 	parsed := 0
-	err = readWebChannelFrames(response.Body, func(frame json.RawMessage) error {
+	err = readWebChannelFrames(bidiBackchannelReader{source: response.Body}, func(frame json.RawMessage) error {
 		count, frameErr := s.consumeBackchannelFrame(frame)
 		parsed += count
 		return frameErr
 	})
 	if errors.Is(err, io.EOF) {
 		err = nil
-	} else if err != nil && bidiNetworkReadError(err) {
+	} else if errors.Is(err, io.ErrUnexpectedEOF) {
 		err = &bidiBackchannelNetworkError{err: err}
 	}
 	return parsed, err
 }
 
-func bidiNetworkReadError(err error) bool {
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
+// bidiBackchannelReader 把 backchannel 响应体的非 EOF 读取错误标为可重连网络错误，帧格式与协议解析错误保持原样
+type bidiBackchannelReader struct {
+	source io.Reader
+}
+
+func (reader bidiBackchannelReader) Read(buffer []byte) (int, error) {
+	count, err := reader.source.Read(buffer)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return count, &bidiBackchannelNetworkError{err: err}
 	}
-	var networkErr net.Error
-	return errors.As(err, &networkErr)
+	return count, err
 }
 
 func (s *BidiSession) consumeBackchannelFrame(raw json.RawMessage) (int, error) {
@@ -877,6 +939,12 @@ func (s *BidiSession) consumeBackchannelFrame(raw json.RawMessage) (int, error) 
 		aid, err := rawInt64(envelope[0], fmt.Sprintf("$webchannel[%d][0]", index), raw)
 		if err != nil {
 			return parsed, withBidiMethod(err)
+		}
+		s.stateMu.Lock()
+		duplicate := aid <= s.aid
+		s.stateMu.Unlock()
+		if duplicate {
+			continue
 		}
 		events, err := s.parsePayload(envelope[1])
 		if err != nil {

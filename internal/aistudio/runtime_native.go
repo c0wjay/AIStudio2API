@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
@@ -25,15 +26,21 @@ import (
 type NativeWorker struct {
 	accountID string
 	// runtimeMu 保护 runtime，重新载入页面后切换为新页面的 runtime
-	runtimeMu   sync.RWMutex
-	runtime     workerRuntime
+	runtimeMu sync.RWMutex
+	runtime   workerRuntime
+	// camoufox 指向 Camoufox 后端 Worker，供无锁读取可用标签页数
+	camoufox    *camoufoxnative.Worker
 	reloadMu    sync.Mutex
 	operationMu sync.Mutex
 	stateMu     sync.RWMutex
 	state       WorkerState
-	// tabsMu 保护 tabs 与各页面的 holder、used、retired；tabs 是账户的各页面，第一个是主页面，其余是账户并发时按需打开的页面与重新载入前仍有请求在用、等其租约归还后关闭的页面
+	// tabsMu 保护 tabs、onPage 与各页面的 holder、used、retired；tabs 是账户的各页面，第一个是主页面，其余是账户并发时按需打开的页面与重新载入前仍有请求在用、等其租约归还后关闭的页面
 	tabsMu sync.Mutex
 	tabs   []*pageTab
+	// onPage 保存等待页面就绪的租约回调，租约取得页面时执行并移除，租约归还时清理
+	onPage map[*AccountLease][]func(context.Context, workerRuntime)
+	// readyPages 是 SpiderMonkey 后端当前未退役的可用页面数（0 表示仅主页面，-1 表示已关闭），供选号路径无锁读取
+	readyPages atomic.Int32
 	// openingMu 串行化按需新开页面，关闭页面时先等进行中的新开结束；spare 表示后台正在打开一个页面，openErr 是最近一次后台新开失败的原因，tabsChanged 在有页面空出、新开结束或 Worker 关闭时关闭并换新，都由 tabsMu 保护
 	openingMu   sync.Mutex
 	spare       bool
@@ -52,7 +59,7 @@ type camoufoxRuntime struct {
 	*camoufoxnative.Worker
 }
 
-// Reload 按官网冷启动重新载入页面：当前标签页空闲时在其中重新载入，有进行中的请求时在新标签页中载入并切换过去，原标签页在请求结束后关闭；返回同一 runtime
+// Reload 在新标签页中按官网冷启动重新载入页面，载入成功后切换过去并关闭空闲原标签页，原标签页有进行中的请求时在其请求结束后关闭；返回同一 runtime
 func (runtime camoufoxRuntime) Reload(ctx context.Context) (workerRuntime, error) {
 	return runtime, runtime.Worker.Reload(ctx)
 }
@@ -99,6 +106,7 @@ func NewNativeWorker(ctx context.Context, accountID string, options camoufoxnati
 	worker := &NativeWorker{
 		accountID: accountID,
 		runtime:   camoufoxRuntime{runtime},
+		camoufox:  runtime,
 		state: WorkerState{
 			AccountID: accountID,
 			Phase:     WorkerReady,
@@ -124,7 +132,7 @@ type functionContinuer interface {
 // skipFunctionTabKey 标记请求在函数调用标签页不可用后改走非界面取 proof 路径
 type skipFunctionTabKey struct{}
 
-// generator 返回在页面界面运行该请求的 runtime：Camoufox 后端、未带 proof 的 GenerateContent，最后一个轮次是带文本的 user 轮次，或是回应页面最后一轮函数调用的函数结果
+// generator 返回在页面界面运行该请求的 runtime：Camoufox 后端、未带 proof 的 GenerateContent，最后一个轮次是带文本或附件的 user 轮次，或是回应页面最后一轮函数调用的函数结果
 func (worker *NativeWorker) generator(ctx context.Context, request ProtectedRequest) (pageGenerator, bool) {
 	runtime := worker.current()
 	generator, ok := runtime.(pageGenerator)
@@ -134,12 +142,17 @@ func (worker *NativeWorker) generator(ctx context.Context, request ProtectedRequ
 	if _, typed := camoufoxnative.GeneratePrompt(request.Body); typed {
 		return generator, true
 	}
-	if ctx.Value(skipFunctionTabKey{}) != nil {
-		return nil, false
+	if _, result := wireFunctionResult(request.Body); result {
+		if ctx.Value(skipFunctionTabKey{}) != nil {
+			return nil, false
+		}
+		continuer, ok := runtime.(functionContinuer)
+		return generator, ok && continuer.ContinuesFunctionCall(request.Body)
 	}
-	continuer, ok := runtime.(functionContinuer)
-	_, result := wireFunctionResult(request.Body)
-	return generator, ok && result && continuer.ContinuesFunctionCall(request.Body)
+	if camoufoxnative.GenerateAttachments(request.Body) > 0 {
+		return generator, true
+	}
+	return nil, false
 }
 
 // missingFunctionTab 判断请求本应在 Camoufox 函数调用标签页由页面取 proof，但该标签页已不可用
@@ -203,11 +216,16 @@ func (worker *NativeWorker) Prepare(ctx context.Context, request ProtectedReques
 		}
 		_, rerun := ctx.Value(pageRerunKey{}).(int)
 		generate := strings.HasSuffix(request.URL, "/GenerateContent")
+		assistantGen := strings.HasSuffix(request.URL, "/StreamRunAgentTask") || strings.HasSuffix(request.URL, "/CodeAssistantOffline")
 		result, submit := "", false
 		if generate && request.PagePrompt == "" && !rerun {
 			result, submit = wireFunctionResult(request.Body)
 		}
-		proof, page, headers, err = worker.proofAndHeaders(gesture, proofDigest(request), request.PagePrompt, request.Body, generate && (request.PagePrompt != "" || rerun), result, submit)
+		runBody := request.Body
+		if assistantGen {
+			runBody = nil
+		}
+		proof, page, headers, err = worker.proofAndHeaders(gesture, proofDigest(request), request.PagePrompt, runBody, (generate && (request.PagePrompt != "" || rerun)) || (assistantGen && request.PagePrompt != ""), result, submit)
 	} else {
 		headers, err = worker.current().ProtocolHeaders(ctx)
 	}
@@ -340,8 +358,16 @@ func stringEnd(body []byte, from int) (int, bool) {
 	return 0, false
 }
 
-// pageCountTokensDelay 是官网页面在 GenerateContent 发出后统计用户轮次 token 的时延
-const pageCountTokensDelay = 2200 * time.Millisecond
+// pageCountTokensDelayMin 是官网页面在 GenerateContent 发出后统计用户轮次 token 的最短时延，实际按官网实测在 [1970, 2150] ms 内抽样
+const (
+	pageCountTokensDelayMin  = 1970 * time.Millisecond
+	pageCountTokensDelaySpan = 180 * time.Millisecond
+)
+
+// pageCountTokensDelay 返回官网页面伴随 CountTokens 的发出时延
+func pageCountTokensDelay() time.Duration {
+	return pageCountTokensDelayMin + rand.N(pageCountTokensDelaySpan)
+}
 
 // pageSubmitCountDelay 是官网页面提交函数结果、发出 GenerateContent 后统计函数调用与函数结果两轮 token 的最短时延，实际另加不超过 150 ms 的随机值
 const pageSubmitCountDelay = 250 * time.Millisecond
@@ -360,7 +386,7 @@ func (worker *NativeWorker) SendProtected(ctx context.Context, request Protected
 		ctx = withFollowUp(ctx, followUp{URL: makerSuiteRPCURL + "CountTokens", Body: body, Delay: delay})
 	}
 	headers := request.Headers
-	if strings.HasSuffix(request.URL, "/GenerateContent") {
+	if strings.HasSuffix(request.URL, "/GenerateContent") || strings.HasSuffix(request.URL, "/StreamRunAgentTask") || strings.HasSuffix(request.URL, "/CodeAssistantOffline") {
 		headers = headers.Clone()
 		headers.Set("Priority", "u=0")
 	}
@@ -396,6 +422,9 @@ func (worker *NativeWorker) generate(ctx context.Context, generator pageGenerato
 		Body: request.Body, ProofStart: request.ProofAt, ProofEnd: request.ProofAt + len("null"), Digest: fmt.Sprintf("%x", digest), Result: result,
 		Step: func(step camoufoxnative.GenerateStep) {
 			if step == camoufoxnative.StepSent {
+				if onSent := camoufoxnative.ProtectedSent(ctx); onSent != nil {
+					onSent()
+				}
 				reportRequestPhase(ctx, RequestPhaseSendingUpstream)
 				return
 			}
@@ -426,7 +455,7 @@ func countTokensBody(generate ProtectedRequest) ([]byte, time.Duration, bool) {
 	}
 	if generate.PagePrompt != "" {
 		body, err := json.Marshal([]any{model, []any{[]any{[]any{[]any{nil, generate.PagePrompt}}, "user"}}})
-		return body, pageCountTokensDelay, err == nil
+		return body, pageCountTokensDelay(), err == nil
 	}
 	if _, result := wireFunctionResult(generate.Body); !result {
 		return nil, 0, false
@@ -466,11 +495,7 @@ func (worker *NativeWorker) SendPageRPC(ctx context.Context, signer *Signer, rpc
 	if err != nil {
 		return nil, err
 	}
-	tab, err := worker.usePage(ctx)
-	if err != nil {
-		return nil, err
-	}
-	runtime := worker.tabPage(tab)
+	runtime := worker.pageForRPC(ctx)
 	headers, err := runtime.ProtocolHeaders(ctx)
 	if err != nil {
 		return nil, err
@@ -552,6 +577,7 @@ func (worker *NativeWorker) Close() error {
 	defer worker.operationMu.Unlock()
 	pageWorkers.CompareAndDelete(worker.accountID, worker)
 	worker.setPhase(WorkerClosing)
+	worker.readyPages.Store(-1)
 	err := errors.Join(worker.closeExtraPages(), worker.current().Close())
 	if err == nil {
 		worker.setPhase(WorkerClosed)

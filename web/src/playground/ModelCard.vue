@@ -71,8 +71,7 @@ const agentName = computed(() => {
         :aria-label="t('pg.selectAgentModel')"
         @click="openAgentModel(model!, choice())"
       >
-        <span>{{ agentName }}</span
-        ><UiIcon name="chevronRight" :size="16" />
+        <span>{{ agentName }}</span><UiIcon name="chevronRight" :size="16" />
       </button>
     </div>
   </div>
@@ -116,7 +115,7 @@ const agentName = computed(() => {
   color: var(--color-v3-text);
   cursor: pointer;
   text-align: start;
-  transition: all 0.2s ease;
+  transition: box-shadow 0.2s ease;
 }
 
 .model-selector-card.side-by-side:hover {

@@ -1,19 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onActivated,
+  onDeactivated,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { parseAccountBindings } from '@/accountBindings'
 import { api } from '@/api'
 import { maskKey, splitKeys } from '@/apikey'
+import { useConsole } from '@/console'
 import { desktopPlatform, keepPage, sendDesktop } from '@/desktop'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import type { IconName } from '@/icons'
+import { useHorizontalNavFade } from '@/navScroll'
 import { maskedProxy } from '@/proxy'
 import type { Account, FirstEventLatency, Model, ServiceConfig, UpstreamChannel } from '@/types'
 import { useQueryParam } from '@/url'
 import { SliderRange, SliderRoot, SliderThumb, SliderTrack } from 'reka-ui'
+import AccountFilterMenu from './AccountFilterMenu.vue'
 import AccountOrderList from './AccountOrderList.vue'
 import ApiKeyInput from './ApiKeyInput.vue'
+import DetailDialog from './DetailDialog.vue'
 import DurationInput from './DurationInput.vue'
+import ModelAccountRows from './ModelAccountRows.vue'
 import PairRows from './PairRows.vue'
 import PathList from './PathList.vue'
 import SettingRow from './SettingRow.vue'
@@ -39,6 +55,8 @@ const { t, locale, errorText } = useI18n()
 const saving = ref(false)
 const revealKey = ref(false)
 const adminPassword = ref('')
+const adminPasswordError = ref('')
+const adminPasswordInput = useTemplateRef<HTMLInputElement>('adminPasswordInput')
 // form 是编辑中的配置，读到 props.config 后由 resetForm 填入，表单只在读到配置后显示
 const form = reactive({} as ServiceConfig)
 
@@ -86,6 +104,8 @@ const sections: {
       'routing_strategy',
       'account_order',
       'max_account_switches',
+      'max_quota_switches',
+      'account_switch_interval',
     ],
   },
   {
@@ -96,6 +116,9 @@ const sections: {
       'waa_backend',
       'upstream_channels',
       'build_native_nonstream',
+      'build_chat_models',
+      'build_chat_protocol',
+      'generate_content_accounts',
       'init_timeout',
       'request_timeout',
       'first_event_timeout',
@@ -110,6 +133,7 @@ const sections: {
     fields: [
       'model_mapping',
       'model_channels',
+      'model_accounts',
       'nonstream_keepalive',
       'fake_stream',
       'youtube_links',
@@ -125,7 +149,7 @@ const sections: {
     id: 'sillytavern',
     label: 'settings.section.sillytavern',
     icon: 'playground',
-    fields: ['reply_tool', 'thinking_guard', 'user_message_rewrite'],
+    fields: ['sillytavern_api_keys', 'reply_tool', 'thinking_guard', 'user_message_rewrite'],
   },
   {
     id: 'network',
@@ -259,6 +283,27 @@ const changedFields = computed(() => {
   )
 })
 const changedCount = computed(() => changedFields.value.size + (adminPassword.value ? 1 : 0))
+// formEl 是设置表单的滚动区域，contentEl 是其中的内容列
+const formEl = ref<HTMLFormElement>()
+const contentEl = ref<HTMLElement>()
+const sectionNav = useTemplateRef<HTMLElement>('sectionNav')
+const navFadeRight = useHorizontalNavFade(sectionNav)
+// contentFits 表示内容列不加底部留白时放得下滚动区域，放得下时不留底部留白
+const contentFits = ref(true)
+
+// measureFit 按去掉底部留白后的内容高度更新 contentFits
+function measureFit(): void {
+  const padding = parseFloat(getComputedStyle(contentEl.value!).paddingBottom)
+  contentFits.value = formEl.value!.scrollHeight - padding <= formEl.value!.clientHeight
+}
+
+watch(contentEl, (content, _, onCleanup) => {
+  if (!content) return
+  const observer = new ResizeObserver(measureFit)
+  observer.observe(formEl.value!)
+  observer.observe(content)
+  onCleanup(() => observer.disconnect())
+})
 
 // sectionChanged 判断分组是否有未保存的修改
 function sectionChanged(item: (typeof sections)[number]): boolean {
@@ -306,6 +351,22 @@ const firstEventTimeoutMode = computed({
   },
 })
 
+// quotaSwitchesMode 是额度用尽换号上限的方式，选自定义时填入 1 次
+const quotaSwitchesMode = computed({
+  get: () => (form.max_quota_switches === 'off' ? 'off' : 'custom'),
+  set: (mode: string) => {
+    form.max_quota_switches = mode === 'custom' ? '1' : 'off'
+  },
+})
+
+// switchIntervalMode 是换号最短间隔的方式，选自定义时填入 5 秒
+const switchIntervalMode = computed({
+  get: () => (form.account_switch_interval === 'off' ? 'off' : 'custom'),
+  set: (mode: string) => {
+    form.account_switch_interval = mode === 'custom' ? '5' : 'off'
+  },
+})
+
 // firstEventTimeoutHedgeWarning 在同时自定义首字超时与首字对冲且首字超时不大于对冲秒数时提醒
 const firstEventTimeoutHedgeWarning = computed(() => {
   if (firstEventTimeoutMode.value !== 'custom' || hedgeMode.value !== 'custom') return false
@@ -347,8 +408,6 @@ function environmentKey(field: keyof ServiceConfig): string | undefined {
 
 // apiKeyList 是表单中逗号分隔的各个 API key
 const apiKeyList = computed(() => splitKeys(form.proxy_api_key ?? ''))
-// activeKeys 是生效中的各个 API key
-const activeKeys = computed(() => splitKeys(props.config?.active_proxy_api_key ?? ''))
 
 // writeKeyAccounts 按 API key 的顺序写回 api_key_accounts，去掉已不在 key 列表中的绑定
 function writeKeyAccounts(bindings: Map<string, string[]>): void {
@@ -361,6 +420,13 @@ function writeKeyAccounts(bindings: Map<string, string[]>): void {
 // keyBindings 是表单中各 API key 可用的账户 ID
 const keyBindings = computed(() => parseAccountBindings(form.api_key_accounts ?? ''))
 
+// keyAccountsText 是 key 可用的全部账户名称，下拉按钮截断时悬停显示
+function keyAccountsText(key: string): string {
+  return (keyBindings.value.get(key) ?? [])
+    .map((id) => props.accounts.find((account) => account.id === id)?.label ?? id)
+    .join(', ')
+}
+
 // setKeyAccounts 设置 key 可用的账户，空列表表示可用全部账户
 function setKeyAccounts(key: string, ids: string[]): void {
   const bindings = new Map(keyBindings.value)
@@ -369,16 +435,67 @@ function setKeyAccounts(key: string, ids: string[]): void {
   writeKeyAccounts(bindings)
 }
 
-// accountLabel 返回账户 ID 对应的显示名称
-function accountLabel(id: string): string {
-  return props.accounts.find((account) => account.id === id)?.label ?? id
+// focusKeyInput 切到服务分组，把本地 API 密钥的输入框滚入视野并聚焦
+async function focusKeyInput(): Promise<void> {
+  section.value = 'service'
+  await nextTick()
+  const input = document.getElementById('setting-api-key')
+  input?.scrollIntoView({ block: 'center' })
+  input?.focus({ preventScroll: true })
 }
 
-// keyAccountsLabel 是 key 账户选择按钮的文字：未选时为全部账户，只选一个时为该账户
-function keyAccountsLabel(key: string): string {
-  const ids = keyBindings.value.get(key) ?? []
-  if (ids.length === 0) return t('settings.keyAccountsAll')
-  return ids.length === 1 ? accountLabel(ids[0]!) : t('settings.keyAccountsSome')
+// sillyTavernKeys 是 For SillyTavern 各项生效的 API key，只保留仍在密钥列表中的 key，为空时对全部 key 生效
+const sillyTavernKeys = computed(() =>
+  splitKeys(form.sillytavern_api_keys ?? '').filter((key) => apiKeyList.value.includes(key)),
+)
+
+// sillyTavernKeysLabel 是生效密钥下拉按钮的文字：未选时为全部密钥，选中时为第一个密钥
+const sillyTavernKeysLabel = computed(() => {
+  const first = sillyTavernKeys.value[0]
+  if (first === undefined) return t('settings.sillyTavernKeysAll')
+  return revealKey.value ? first : maskKey(first)
+})
+
+// migratedAccounts 是模型目录中有模型被 Google 迁移到任务接口的账户
+const migratedAccounts = computed(() =>
+  props.accounts.filter((account) => (account.migrated_models?.length ?? 0) > 0),
+)
+
+// generateContentAccounts 是表单中迁移模型改走 GenerateContent 的账户 ID
+const generateContentAccounts = computed(() =>
+  (form.generate_content_accounts ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean),
+)
+
+// accountsMigratedFirst 是账户下拉的选项顺序：已迁移的账户排在前面
+const accountsMigratedFirst = computed(() => [
+  ...migratedAccounts.value,
+  ...props.accounts.filter((account) => !migratedAccounts.value.includes(account)),
+])
+
+// migratedMark 返回已迁移账户在下拉中的标记与它被迁移的模型
+function migratedMark(id: string): { text: string; tip: string } | undefined {
+  const models = props.accounts.find((account) => account.id === id)?.migrated_models ?? []
+  if (models.length === 0) return undefined
+  return {
+    text: t('settings.migratedTag'),
+    tip: t('settings.migratedTagHelp').replace('{models}', models.join(', ')),
+  }
+}
+
+// unselectedMigrated 是已识别为迁移、尚未选中的账户
+const unselectedMigrated = computed(() =>
+  migratedAccounts.value.filter((account) => !generateContentAccounts.value.includes(account.id)),
+)
+
+// selectMigrated 把全部已迁移的账户加入改走 GenerateContent 的账户
+function selectMigrated(): void {
+  form.generate_content_accounts = [
+    ...generateContentAccounts.value,
+    ...unselectedMigrated.value.map((account) => account.id),
+  ].join(',')
 }
 
 // modelIDs 是模型目录中的全部模型 ID
@@ -409,21 +526,126 @@ const hedgeModelsLabel = computed(() => {
 watch(apiKeyList, () => {
   if (form.api_key_accounts !== undefined)
     writeKeyAccounts(parseAccountBindings(form.api_key_accounts))
+  if (form.sillytavern_api_keys !== undefined)
+    form.sillytavern_api_keys = sillyTavernKeys.value.join(',')
 })
+
+const {
+  status,
+  serviceState,
+  floatBottomOffset,
+  settingsUnsaved,
+  registerSettingsDiscard,
+  requestUnsavedLeave,
+} = useConsole()
+// unsavedBar 是底部的未保存修改栏，显示期间把右下浮层栈抬到它上方
+const unsavedBar = useTemplateRef<HTMLElement>('unsavedBar')
+const panelActive = ref(true)
+// syncFloatOffset 按未保存栏的实际高度计算浮层栈底距（底边 16 px 加间距 12 px）
+function syncFloatOffset(): void {
+  const el = unsavedBar.value
+  if (!panelActive.value || el === null) {
+    floatBottomOffset.value = 0
+    return
+  }
+  const height = Math.ceil(el.getBoundingClientRect().height)
+  floatBottomOffset.value = height > 0 ? height + 28 : 0
+}
+const unsavedBarResize = new ResizeObserver(syncFloatOffset)
+watch(
+  [unsavedBar, panelActive],
+  ([el, active]) => {
+    unsavedBarResize.disconnect()
+    if (active && el !== null) unsavedBarResize.observe(el)
+    syncFloatOffset()
+  },
+  { flush: 'post', immediate: true },
+)
+onActivated(() => (panelActive.value = true))
+onDeactivated(() => (panelActive.value = false))
+// restartPending 表示已保存的 WAA 后端或账户状态目录要在生成服务重启后生效，生成服务停止后清除
+const restartPending = ref(false)
+watch(
+  () => props.config,
+  (config) => (restartPending.value = config?.service_restart_required === true),
+  { immediate: true },
+)
+watch(serviceState, (state) => {
+  if (state === 'stopping' || state === 'stopped') restartPending.value = false
+})
+// restartDialog 表示保存后询问是否立即重启生成服务
+const restartDialog = ref(false)
+const restarting = ref(false)
+// activeRequests 是生成服务进行中的请求数
+const activeRequests = computed(() => status.value?.active_requests ?? 0)
+// restartImpact 是重启生成服务会中断的请求数说明
+const restartImpact = computed(() => {
+  if (activeRequests.value === 0) return t('settings.restartNoRequests')
+  return t(
+    activeRequests.value === 1 ? 'settings.restartInterruptsOne' : 'settings.restartInterrupts',
+  ).replace('{count}', String(activeRequests.value))
+})
+
+// restartService 以已保存的配置重启生成服务，进行中的请求随之中断
+async function restartService(): Promise<void> {
+  restartDialog.value = false
+  restarting.value = true
+  try {
+    status.value = await api.restartService()
+    if (status.value.state === 'RUNNING') emit('notice', t('settings.serviceRestarted'), 'success')
+    else
+      emit(
+        'notice',
+        t('settings.serviceRestartState').replace(
+          '{state}',
+          t(status.value.state === 'LAUNCHING' ? 'state.launching' : 'state.stopped'),
+        ),
+        'error',
+      )
+  } catch (error) {
+    emit('notice', errorText(error), 'error')
+  } finally {
+    restarting.value = false
+  }
+}
+
+// editableFields 是设置页全部可编辑字段集合
+const editableFields = new Set<keyof ServiceConfig>(sections.flatMap((item) => item.fields))
 
 // resetForm 用已保存配置覆盖表单
 function resetForm(config: ServiceConfig): void {
   Object.assign(form, JSON.parse(JSON.stringify(config)) as ServiceConfig)
   adminPassword.value = ''
+  adminPasswordError.value = ''
+}
+
+// syncConfig 在外部保存配置（如模型目录切换开关）时只同步用户未改动的字段，保留未保存修改
+function syncConfig(next: ServiceConfig, previous: ServiceConfig | null | undefined): void {
+  if (previous === null || previous === undefined) {
+    resetForm(next)
+    return
+  }
+  const cloned = JSON.parse(JSON.stringify(next)) as ServiceConfig
+  for (const key of Object.keys(cloned) as (keyof ServiceConfig)[]) {
+    if (editableFields.has(key) && JSON.stringify(form[key]) !== JSON.stringify(previous[key])) {
+      continue
+    }
+    ;(form as Record<string, unknown>)[key] = cloned[key]
+  }
 }
 
 watch(
   () => props.config,
-  (config) => {
-    if (config !== null) resetForm(config)
+  (next, previous) => {
+    if (next !== null) syncConfig(next, previous)
   },
   { immediate: true },
 )
+
+watch(changedCount, (count) => (settingsUnsaved.value = count > 0), { immediate: true })
+watch([() => form.admin_auth_enabled, adminPassword], () => {
+  if (!form.admin_auth_enabled || adminPassword.value.trim() !== '') adminPasswordError.value = ''
+})
 
 // warnUnsaved 在存在未保存修改时请求浏览器确认离开页面
 function warnUnsaved(event: BeforeUnloadEvent): void {
@@ -433,12 +655,25 @@ function warnUnsaved(event: BeforeUnloadEvent): void {
 // releasePage 撤销关闭桌面窗口时为未保存修改保留页面的登记
 const releasePage = keepPage(() => changedCount.value > 0)
 
-// removeLeaveGuard 撤销离开管理端时对未保存修改的确认，确认离开时放弃修改
-const removeLeaveGuard = useRouter().beforeEach((to) => {
-  if (to.name === 'console' || changedCount.value === 0) return true
-  if (!window.confirm(t('settings.leaveUnsaved'))) return false
+const router = useRouter()
+let allowLeave = false
+
+registerSettingsDiscard(() => {
   if (props.config !== null) resetForm(props.config)
-  return true
+})
+
+// removeLeaveGuard 撤销离开管理端时对未保存修改的确认，拦截后由站内对话框询问
+const removeLeaveGuard = router.beforeEach((to) => {
+  if (allowLeave || to.name === 'console' || to.path === '/login' || changedCount.value === 0)
+    return true
+  const target = to.fullPath
+  requestUnsavedLeave(() => {
+    allowLeave = true
+    void router.push(target).finally(() => {
+      allowLeave = false
+    })
+  })
+  return false
 })
 
 onMounted(() => {
@@ -452,13 +687,31 @@ onMounted(() => {
 })
 onUnmounted(() => {
   window.removeEventListener('beforeunload', warnUnsaved)
+  unsavedBarResize.disconnect()
+  floatBottomOffset.value = 0
+  settingsUnsaved.value = false
+  registerSettingsDiscard(null)
   releasePage()
   removeLeaveGuard()
 })
 
 // saveConfig 原子保存全局配置
 async function saveConfig(): Promise<void> {
+  if (form.admin_auth_enabled && !form.admin_password_set && adminPassword.value.trim() === '') {
+    adminPasswordError.value = t('settings.adminPasswordRequired')
+    section.value = 'security'
+    await nextTick()
+    adminPasswordInput.value?.focus()
+    return
+  }
+  adminPasswordError.value = ''
   saving.value = true
+  const restartFields =
+    changedFields.value.has('waa_backend') || changedFields.value.has('auth_states')
+  const sessionFields =
+    changedFields.value.has('admin_auth_enabled') ||
+    changedFields.value.has('admin_username') ||
+    adminPassword.value !== ''
   try {
     const saved = await api.saveConfig({
       ...form,
@@ -466,17 +719,16 @@ async function saveConfig(): Promise<void> {
       warm_startup_concurrency: Math.min(form.warm_startup_concurrency, form.max_active_workers),
       ...(adminPassword.value ? { admin_password: adminPassword.value } : {}),
     })
+    resetForm(saved)
     emit('saved', saved)
     if (desktopPlatform === 'darwin') sendDesktop(`dock:${saved.hide_dock_icon ? 'hide' : 'show'}`)
-    if (saved.management_restart_required && saved.service_restart_required) {
-      emit('notice', t('settings.savedBoth'), 'success')
-    } else if (saved.management_restart_required) {
-      emit('notice', t('settings.savedManagement'), 'success')
-    } else if (saved.service_restart_required) {
-      emit('notice', t('settings.savedService'), 'success')
-    } else {
-      emit('notice', t('settings.saved'), 'success')
-    }
+    if (sessionFields) window.dispatchEvent(new Event('admin-session-changed'))
+    emit(
+      'notice',
+      t(saved.management_restart_required ? 'settings.savedManagement' : 'settings.saved'),
+      'success',
+    )
+    if (restartFields && saved.service_restart_required) restartDialog.value = true
   } catch (error) {
     emit('notice', errorText(error), 'error')
   } finally {
@@ -503,45 +755,69 @@ async function saveConfig(): Promise<void> {
     </div>
     <form
       v-else
+      ref="formEl"
       class="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]"
       novalidate
       @submit.prevent="saveConfig"
     >
       <div class="page-x flex flex-col @max-3xl:px-0 @3xl:flex-row">
-        <nav
-          class="sticky top-0 z-10 flex shrink-0 gap-1 overflow-x-auto border-b border-line bg-canvas px-4 py-2 @3xl:w-56 @3xl:flex-col @3xl:self-start @3xl:border-b-0 @3xl:px-0 @3xl:py-8"
-          :aria-label="t('section.settings.title')"
+        <div
+          class="sticky top-0 z-10 shrink-0 border-b border-line bg-canvas @3xl:w-56 @3xl:self-start @3xl:border-b-0"
         >
-          <button
-            v-for="item in sections"
-            :key="item.id"
-            type="button"
-            class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
-            :class="
-              section === item.id
-                ? 'bg-raised text-white'
-                : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
-            "
-            :aria-current="section === item.id ? 'page' : undefined"
-            @click="section = item.id"
+          <nav
+            ref="sectionNav"
+            class="nav-scroll-x flex gap-1 overflow-x-auto px-4 py-2 @3xl:flex-col @3xl:px-0 @3xl:py-8"
+            :class="{ 'nav-fade-right': navFadeRight }"
+            :aria-label="t('section.settings.title')"
           >
-            <UiIcon :name="item.icon" :size="15" />
-            <span class="flex-1">{{ t(item.label) }}</span>
-            <span
-              v-if="sectionChanged(item)"
-              v-tooltip="t('settings.unsavedSection')"
-              class="h-1.5 w-1.5 rounded-full bg-gray-400"
-              ><span class="sr-only">{{ t('settings.unsavedSection') }}</span></span
+            <button
+              v-for="item in sections"
+              :key="item.id"
+              type="button"
+              class="flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-left text-sm whitespace-nowrap transition-colors @3xl:whitespace-normal"
+              :class="
+                section === item.id
+                  ? 'bg-raised text-white'
+                  : 'text-gray-400 hover:bg-raised/60 hover:text-gray-200'
+              "
+              :aria-current="section === item.id ? 'page' : undefined"
+              @click="section = item.id"
             >
-          </button>
-        </nav>
+              <UiIcon :name="item.icon" :size="15" />
+              <span class="flex-1">{{ t(item.label) }}</span>
+              <span
+                v-if="sectionChanged(item)"
+                v-tooltip="t('settings.unsavedSection')"
+                class="h-1.5 w-1.5 rounded-full bg-gray-400"
+                ><span class="sr-only">{{ t('settings.unsavedSection') }}</span></span
+              >
+            </button>
+          </nav>
+        </div>
 
-        <div class="min-w-0 flex-1 px-4 pt-4 pb-28 @3xl:pt-8 @3xl:pr-0 @3xl:pl-8">
+        <div
+          ref="contentEl"
+          class="min-w-0 flex-1 px-4 pt-4 @3xl:pt-8 @3xl:pr-0 @3xl:pl-8"
+          :class="changedCount > 0 ? 'pb-28' : contentFits ? '' : 'pb-8'"
+        >
           <div
-            v-if="config.service_restart_required"
-            class="mb-3 rounded-md border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 text-sm text-blue-200"
+            v-if="restartPending"
+            role="status"
+            class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-md border border-blue-500/30 bg-blue-500/10 px-4 py-2.5 text-sm text-blue-200"
           >
-            {{ t('settings.pendingService') }}
+            <p class="min-w-0 flex-1">
+              {{ t('settings.pendingService') }}
+              <span class="text-blue-300/80">{{ restartImpact }}</span>
+            </p>
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1.5 rounded border border-blue-500/40 px-3 py-1 text-xs font-medium text-blue-100 transition hover:bg-blue-500/20 disabled:opacity-50"
+              :disabled="restarting"
+              @click="restartService"
+            >
+              <UiIcon v-if="restarting" name="spinner" :size="13" />
+              {{ t('settings.restartService') }}
+            </button>
           </div>
           <div
             v-if="config.management_restart_required"
@@ -557,7 +833,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.autoStart')"
               control-id="setting-auto-start"
               :description="t('settings.autoStartHelp')"
-              effect="management"
+              effect="launch"
               :changed="changedFields.has('auto_start')"
               :env="environmentKey('auto_start')"
             >
@@ -632,7 +908,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.apiKey')"
               control-id="setting-api-key"
               :description="t('settings.apiKeyHelp')"
-              effect="management"
+              effect="immediate"
               :changed="changedFields.has('proxy_api_key')"
               :env="environmentKey('proxy_api_key')"
             >
@@ -641,22 +917,9 @@ async function saveConfig(): Promise<void> {
                 v-model:revealed="revealKey"
                 input-id="setting-api-key"
               />
-              <div
-                v-if="apiKeyList.join(',') !== activeKeys.join(',')"
-                class="mt-1.5 flex flex-wrap items-center gap-1 text-xs text-gray-500"
-              >
-                {{ t('settings.activeValue') }}:
-                <span
-                  v-for="key in activeKeys"
-                  :key="key"
-                  class="rounded border border-line px-1.5 py-0.5 font-mono break-all text-gray-400"
-                  >{{ revealKey ? key : maskKey(key) }}</span
-                >
-                <span v-if="activeKeys.length === 0">{{ t('common.empty') }}</span>
-              </div>
             </SettingRow>
             <SettingRow
-              v-if="apiKeyList.length > 0 && accounts.length > 0"
+              v-if="accounts.length > 0"
               :label="t('settings.apiKeyAccounts')"
               group-id="setting-api-key-accounts"
               :description="t('settings.apiKeyAccountsHelp')"
@@ -665,33 +928,42 @@ async function saveConfig(): Promise<void> {
               :env="environmentKey('api_key_accounts')"
             >
               <div
+                v-if="apiKeyList.length > 0"
                 role="group"
                 aria-labelledby="setting-api-key-accounts-label"
-                class="max-h-60 space-y-2 overflow-y-auto pr-1 [scrollbar-width:thin]"
+                class="grid max-h-60 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 overflow-y-auto pr-1 [scrollbar-width:thin]"
               >
-                <div
-                  v-for="key in apiKeyList"
-                  :key="key"
-                  class="flex items-center justify-between gap-3"
-                >
+                <template v-for="key in apiKeyList" :key="key">
                   <span
+                    v-tooltip.overflow="revealKey ? key : maskKey(key)"
                     data-api-key
-                    class="min-w-0 rounded border border-line bg-raised px-2 py-0.5 font-mono text-xs break-all text-gray-200"
+                    class="max-w-40 truncate rounded border border-line bg-raised px-2 py-0.5 font-mono text-xs text-gray-200"
                     >{{ revealKey ? key : maskKey(key) }}</span
                   >
-                  <FilterMenu
-                    field
-                    class="rounded-md border border-line bg-canvas px-2 py-1.5 text-xs text-gray-200"
-                    :label="keyAccountsLabel(key)"
-                    :options="accounts.map((account) => account.id)"
-                    :selected="keyBindings.get(key) ?? []"
-                    :format="accountLabel"
-                    :search-label="t('settings.accountSearch')"
-                    :empty-label="t('settings.accountNone')"
-                    :clear-label="t('settings.keyAccountsClear')"
-                    @change="setKeyAccounts(key, $event)"
-                  />
-                </div>
+                  <div v-tooltip="keyAccountsText(key)" class="min-w-0">
+                    <AccountFilterMenu
+                      field
+                      class="w-full min-w-0 rounded-md border border-line bg-canvas px-2.5 py-1.5 text-xs text-gray-200"
+                      :accounts="accounts"
+                      :selected="keyBindings.get(key) ?? []"
+                      :aria-label="`${maskKey(key)} · ${t('settings.apiKeyAccounts')}`"
+                      @change="setKeyAccounts(key, $event)"
+                    />
+                  </div>
+                </template>
+              </div>
+              <div
+                v-else
+                class="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-dashed border-line px-3 py-2 text-xs leading-5 text-gray-400"
+              >
+                <span class="min-w-0 flex-1">{{ t('settings.apiKeyAccountsEmpty') }}</span>
+                <button
+                  type="button"
+                  class="shrink-0 font-medium text-blue-400 hover:text-blue-300"
+                  @click="focusKeyInput"
+                >
+                  {{ t('settings.apiKeyAdd') }}
+                </button>
               </div>
             </SettingRow>
             <SettingRow
@@ -842,6 +1114,66 @@ async function saveConfig(): Promise<void> {
                 min="0"
               />
             </SettingRow>
+            <SettingRow
+              :label="t('settings.maxQuotaSwitches')"
+              control-id="setting-max-quota-switches"
+              :description="t('settings.maxQuotaSwitchesHelp')"
+              effect="immediate"
+              :changed="changedFields.has('max_quota_switches')"
+              :env="environmentKey('max_quota_switches')"
+            >
+              <UiSelect
+                id="setting-max-quota-switches"
+                v-model="quotaSwitchesMode"
+                :class="inputClass"
+              >
+                <option value="off">{{ t('settings.maxQuotaSwitchesOff') }}</option>
+                <option value="custom">{{ t('settings.firstEventHedgeCustom') }}</option>
+              </UiSelect>
+              <div v-if="quotaSwitchesMode === 'custom'" class="mt-2 flex items-center gap-2">
+                <input
+                  id="setting-max-quota-switches-count"
+                  v-model.trim="form.max_quota_switches"
+                  :class="inputClass"
+                  :aria-label="t('settings.maxQuotaSwitchesCount')"
+                  inputmode="numeric"
+                  autocomplete="off"
+                />
+                <span class="shrink-0 text-sm text-gray-400">{{
+                  t('settings.maxQuotaSwitchesUnit')
+                }}</span>
+              </div>
+            </SettingRow>
+            <SettingRow
+              :label="t('settings.accountSwitchInterval')"
+              control-id="setting-account-switch-interval"
+              :description="t('settings.accountSwitchIntervalHelp')"
+              effect="immediate"
+              :changed="changedFields.has('account_switch_interval')"
+              :env="environmentKey('account_switch_interval')"
+            >
+              <UiSelect
+                id="setting-account-switch-interval"
+                v-model="switchIntervalMode"
+                :class="inputClass"
+              >
+                <option value="off">{{ t('settings.firstEventHedgeOff') }}</option>
+                <option value="custom">{{ t('settings.firstEventHedgeCustom') }}</option>
+              </UiSelect>
+              <div v-if="switchIntervalMode === 'custom'" class="mt-2 flex items-center gap-2">
+                <input
+                  id="setting-account-switch-interval-seconds"
+                  v-model.trim="form.account_switch_interval"
+                  :class="inputClass"
+                  :aria-label="t('settings.firstEventHedgeSeconds')"
+                  inputmode="numeric"
+                  autocomplete="off"
+                />
+                <span class="shrink-0 text-sm text-gray-400">{{
+                  t('settings.firstEventHedgeUnit')
+                }}</span>
+              </div>
+            </SettingRow>
           </template>
 
           <template v-else-if="section === 'runtime'">
@@ -869,7 +1201,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.channelRow').replace('{channel}', t(channelLabelKey(channel)))"
               :control-id="`setting-channel-${channel}`"
               :description="t('settings.upstreamChannelsHelp')"
-              effect="service"
+              effect="immediate"
               :changed="
                 changedFields.has('upstream_channels') &&
                 form.upstream_channels.includes(channel) !==
@@ -903,17 +1235,106 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.buildNative')"
               control-id="setting-build-native"
               :description="t('settings.buildNativeHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('build_native_nonstream')"
               :env="environmentKey('build_native_nonstream')"
             >
               <UiSwitch id="setting-build-native" v-model="form.build_native_nonstream" />
             </SettingRow>
             <SettingRow
+              :label="t('settings.buildChatModels')"
+              control-id="setting-build-chat-models"
+              :description="t('settings.buildChatModelsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('build_chat_models')"
+              :env="environmentKey('build_chat_models')"
+            >
+              <template #tag>
+                <code class="text-xs text-gray-500">-build</code>
+              </template>
+              <template v-if="form.build_chat_models" #note>
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('models.accountRisk') }}
+                </p>
+              </template>
+              <UiSwitch id="setting-build-chat-models" v-model="form.build_chat_models" />
+            </SettingRow>
+            <SettingRow
+              v-if="form.build_chat_models"
+              :label="t('settings.buildChatProtocol')"
+              control-id="setting-build-chat-protocol"
+              :description="t('settings.buildChatProtocolHelp')"
+              effect="immediate"
+              :changed="changedFields.has('build_chat_protocol')"
+              :env="environmentKey('build_chat_protocol')"
+            >
+              <UiSelect
+                id="setting-build-chat-protocol"
+                v-model="form.build_chat_protocol"
+                :class="inputClass"
+              >
+                <option value="auto">{{ t('settings.buildChatProtocolAuto') }}</option>
+                <option value="agency">{{ t('settings.buildChatProtocolAgency') }}</option>
+                <option value="legacy">{{ t('settings.buildChatProtocolLegacy') }}</option>
+              </UiSelect>
+            </SettingRow>
+            <SettingRow
+              v-if="accounts.length > 0 || form.generate_content_accounts"
+              :label="t('settings.generateContentAccounts')"
+              group-id="setting-generate-content-accounts"
+              :description="t('settings.generateContentAccountsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('generate_content_accounts')"
+              :env="environmentKey('generate_content_accounts')"
+            >
+              <template v-if="generateContentAccounts.length > 0" #note>
+                <p class="mt-1 flex items-start gap-1.5 text-xs leading-5 text-gray-400">
+                  <UiIcon name="warning" :size="13" class="mt-1 shrink-0 text-amber-400" />
+                  {{ t('models.accountRisk') }}
+                </p>
+              </template>
+              <div role="group" aria-labelledby="setting-generate-content-accounts-label">
+                <AccountFilterMenu
+                  field
+                  :class="inputClass"
+                  :accounts="accountsMigratedFirst"
+                  :selected="generateContentAccounts"
+                  :none-label="t('settings.generateContentAccountsNone')"
+                  :clear-label="t('settings.selectionClear')"
+                  :mark="migratedMark"
+                  :aria-label="t('settings.generateContentAccounts')"
+                  @change="form.generate_content_accounts = $event.join(',')"
+                />
+                <p
+                  class="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs leading-5 text-gray-500"
+                  data-migrated-summary
+                >
+                  <span>{{
+                    migratedAccounts.length === 0
+                      ? t('settings.migratedNone')
+                      : t(
+                          migratedAccounts.length === 1
+                            ? 'settings.migratedCountOne'
+                            : 'settings.migratedCount',
+                        ).replace('{count}', String(migratedAccounts.length))
+                  }}</span>
+                  <button
+                    v-if="unselectedMigrated.length > 0"
+                    type="button"
+                    class="font-medium text-blue-400 hover:text-blue-300"
+                    @click="selectMigrated"
+                  >
+                    {{ t('settings.migratedSelect') }}
+                  </button>
+                </p>
+              </div>
+            </SettingRow>
+            <SettingRow
               :label="t('settings.initTimeout')"
               control-id="setting-init-timeout"
               :description="t('settings.initTimeoutHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('init_timeout')"
               :env="environmentKey('init_timeout')"
             >
@@ -927,7 +1348,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.requestTimeout')"
               control-id="setting-request-timeout"
               :description="t('settings.requestTimeoutHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('request_timeout')"
               :env="environmentKey('request_timeout')"
             >
@@ -941,7 +1362,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.firstEventTimeout')"
               control-id="setting-first-event-timeout"
               :description="t('settings.firstEventTimeoutHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('first_event_timeout')"
               :env="environmentKey('first_event_timeout')"
             >
@@ -978,7 +1399,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.firstEventHedge')"
               control-id="setting-first-event-hedge"
               :description="hedgeDescription"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('first_event_hedge')"
               :env="environmentKey('first_event_hedge')"
             >
@@ -1006,7 +1427,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.firstEventHedgeModels')"
               group-id="setting-first-event-hedge-models"
               :description="t('settings.firstEventHedgeModelsHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('first_event_hedge_models')"
               :env="environmentKey('first_event_hedge_models')"
             >
@@ -1068,6 +1489,27 @@ async function saveConfig(): Promise<void> {
               />
             </SettingRow>
             <SettingRow
+              v-if="accounts.length > 0 || form.model_accounts"
+              :label="t('settings.modelAccounts')"
+              group-id="setting-model-accounts"
+              wide
+              :description="t('settings.modelAccountsHelp')"
+              effect="immediate"
+              :changed="changedFields.has('model_accounts')"
+              :env="environmentKey('model_accounts')"
+            >
+              <ModelAccountRows
+                role="group"
+                aria-labelledby="setting-model-accounts-label"
+                :value="form.model_accounts"
+                :models="modelIDs"
+                :accounts="accounts"
+                :model-placeholder="t('settings.selectModel')"
+                :add-label="t('settings.addModelChannel')"
+                @change="form.model_accounts = $event"
+              />
+            </SettingRow>
+            <SettingRow
               :label="t('settings.nonstreamKeepalive')"
               control-id="setting-nonstream-keepalive"
               :description="t('settings.nonstreamKeepaliveHelp')"
@@ -1091,7 +1533,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.youtubeLinks')"
               control-id="setting-youtube-links"
               :description="t('settings.youtubeLinksHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('youtube_links')"
               :env="environmentKey('youtube_links')"
             >
@@ -1111,7 +1553,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.discoverHiddenModels')"
               control-id="setting-discover-hidden-models"
               :description="t('settings.discoverHiddenModelsHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('discover_hidden_models')"
               :env="environmentKey('discover_hidden_models')"
             >
@@ -1131,7 +1573,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.continuationRewrite')"
               control-id="setting-continuation-rewrite"
               :description="t('settings.continuationRewriteHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('continuation_rewrite')"
               :env="environmentKey('continuation_rewrite')"
             >
@@ -1141,7 +1583,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.continuationPrompt')"
               control-id="setting-continuation-prompt"
               :description="t('settings.continuationPromptHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('continuation_prompt')"
               :env="environmentKey('continuation_prompt')"
             >
@@ -1158,7 +1600,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.stripThoughtSignatures')"
               control-id="setting-strip-thought-signatures"
               :description="t('settings.stripThoughtSignaturesHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('strip_thought_signatures')"
               :env="environmentKey('strip_thought_signatures')"
             >
@@ -1170,6 +1612,47 @@ async function saveConfig(): Promise<void> {
           </template>
 
           <template v-else-if="section === 'sillytavern'">
+            <SettingRow
+              :label="t('settings.sillyTavernKeys')"
+              group-id="setting-sillytavern-keys"
+              :description="t('settings.sillyTavernKeysHelp')"
+              effect="immediate"
+              :changed="changedFields.has('sillytavern_api_keys')"
+              :env="environmentKey('sillytavern_api_keys')"
+            >
+              <div
+                v-if="apiKeyList.length > 0"
+                role="group"
+                aria-labelledby="setting-sillytavern-keys-label"
+              >
+                <FilterMenu
+                  field
+                  :class="inputClass"
+                  :label="sillyTavernKeysLabel"
+                  :badge="sillyTavernKeys.length > 1 ? `+${sillyTavernKeys.length - 1}` : ''"
+                  :options="apiKeyList"
+                  :selected="sillyTavernKeys"
+                  :format="(key: string) => (revealKey ? key : maskKey(key))"
+                  :search-label="t('settings.keySearch')"
+                  :empty-label="t('settings.keyNone')"
+                  :clear-label="t('settings.sillyTavernKeysClear')"
+                  @change="form.sillytavern_api_keys = $event.join(',')"
+                />
+              </div>
+              <div
+                v-else
+                class="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-dashed border-line px-3 py-2 text-xs leading-5 text-gray-400"
+              >
+                <span class="min-w-0 flex-1">{{ t('settings.sillyTavernKeysEmpty') }}</span>
+                <button
+                  type="button"
+                  class="shrink-0 font-medium text-blue-400 hover:text-blue-300"
+                  @click="focusKeyInput"
+                >
+                  {{ t('settings.apiKeyAdd') }}
+                </button>
+              </div>
+            </SettingRow>
             <SettingRow
               :label="t('settings.replyTool')"
               control-id="setting-reply-tool"
@@ -1242,7 +1725,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.proxy')"
               control-id="setting-proxy"
               :description="t('settings.proxyHelp')"
-              effect="service"
+              effect="immediate"
               :changed="changedFields.has('proxy')"
               :env="environmentKey('proxy')"
             >
@@ -1260,7 +1743,7 @@ async function saveConfig(): Promise<void> {
               </p>
               <div v-if="config.proxy_pool.length > 1" class="mt-2 text-xs">
                 <p class="text-gray-500">{{ t('settings.proxyPool') }}</p>
-                <ul class="mt-1 space-y-1">
+                <ul class="mt-1 max-h-40 space-y-1 overflow-y-auto pr-1 [scrollbar-width:thin]">
                   <li
                     v-for="entry in config.proxy_pool"
                     :key="entry.proxy"
@@ -1292,7 +1775,7 @@ async function saveConfig(): Promise<void> {
               :label="t('settings.adminAuth')"
               control-id="setting-admin-auth"
               :description="t('settings.adminAuthHelp')"
-              effect="management"
+              effect="immediate"
               :changed="changedFields.has('admin_auth_enabled')"
               :env="environmentKey('admin_auth_enabled')"
             >
@@ -1302,7 +1785,7 @@ async function saveConfig(): Promise<void> {
               <SettingRow
                 :label="t('auth.username')"
                 control-id="setting-admin-username"
-                effect="management"
+                effect="immediate"
                 :changed="changedFields.has('admin_username')"
                 :env="environmentKey('admin_username')"
               >
@@ -1317,19 +1800,29 @@ async function saveConfig(): Promise<void> {
               <SettingRow
                 :label="t('settings.adminPassword')"
                 control-id="setting-admin-password"
-                effect="management"
+                effect="immediate"
                 :changed="adminPassword !== ''"
                 :env="environmentKey('admin_password')"
               >
                 <input
                   id="setting-admin-password"
+                  ref="adminPasswordInput"
                   v-model="adminPassword"
                   name="admin_password"
                   type="password"
                   autocomplete="new-password"
-                  :placeholder="form.admin_password_set ? t('settings.keepPassword') : ''"
+                  :required="form.admin_auth_enabled && !form.admin_password_set"
+                  :aria-invalid="adminPasswordError !== '' || undefined"
+                  :placeholder="
+                    form.admin_password_set
+                      ? t('settings.keepPassword')
+                      : t('settings.adminPasswordRequired')
+                  "
                   :class="inputClass"
                 />
+                <p v-if="adminPasswordError" role="alert" class="mt-1 text-xs text-red-300">
+                  {{ adminPasswordError }}
+                </p>
               </SettingRow>
             </template>
             <SettingRow
@@ -1375,6 +1868,7 @@ async function saveConfig(): Promise<void> {
       <Transition name="notice">
         <div
           v-if="changedCount > 0"
+          ref="unsavedBar"
           class="fixed right-4 bottom-4 left-4 z-40 flex items-center gap-3 rounded-lg border border-line bg-overlay px-4 py-3 shadow-2xl shadow-black/50 md:left-auto md:min-w-[26rem]"
           role="region"
           :aria-label="t('settings.unsavedBar')"
@@ -1406,5 +1900,36 @@ async function saveConfig(): Promise<void> {
         </div>
       </Transition>
     </form>
+    <DetailDialog
+      :open="restartDialog"
+      :title="t('settings.restartTitle')"
+      narrow
+      @close="restartDialog = false"
+    >
+      <p class="leading-6 text-gray-300">{{ t('settings.pendingService') }}</p>
+      <p
+        class="mt-2 leading-6"
+        :class="activeRequests > 0 ? 'text-amber-300' : 'text-gray-400'"
+        data-restart-impact
+      >
+        {{ restartImpact }}
+      </p>
+      <div class="mt-5 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="rounded border border-line bg-raised px-3 py-1.5 text-sm text-gray-300 transition hover:bg-line"
+          @click="restartDialog = false"
+        >
+          {{ t('settings.restartLater') }}
+        </button>
+        <button
+          type="button"
+          class="rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-500"
+          @click="restartService"
+        >
+          {{ t('settings.restartService') }}
+        </button>
+      </div>
+    </DetailDialog>
   </section>
 </template>

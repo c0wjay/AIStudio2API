@@ -13,6 +13,9 @@ import (
 
 const quotaResetTimezone = "America/Los_Angeles"
 
+// ShortLimitKind 是短期限额冷却的类型名，也是其冷却原因的前缀
+const ShortLimitKind = "短期限额"
+
 // PlanLimitKind 是套餐限额冷却的类型名，也是其冷却原因的前缀
 const PlanLimitKind = "套餐限额"
 
@@ -25,7 +28,7 @@ func RequestQuotaCooldown(reason string) bool {
 }
 
 // quotaCooldownKinds 是上游以 429 限制额度时冷却的类型名
-var quotaCooldownKinds = []string{"短期限额", "分钟限额", DailyLimitKind, PlanLimitKind, "无配额"}
+var quotaCooldownKinds = []string{ShortLimitKind, "分钟限额", DailyLimitKind, PlanLimitKind, "无配额"}
 
 // quotaCooldownReason 判断冷却原因是否来自上游 429 额度限制
 func quotaCooldownReason(reason string) bool {
@@ -41,11 +44,8 @@ var rejectedSizeBackoff = []time.Duration{5 * time.Minute, 15 * time.Minute, 30 
 // quotaLimitPattern 匹配额度错误中逐项列出的额度上限
 var quotaLimitPattern = regexp.MustCompile(`limit: (\d+)`)
 
-// usageLimitResetPattern 匹配套餐限额错误中 resets in 之后的恢复等待时长片段
-var usageLimitResetPattern = regexp.MustCompile(`resets in\s+(\d+\s+(?:days?|hours?|minutes?|seconds?)(?:(?:,\s*(?:and\s+)?|\s+and\s+|\s+)\d+\s+(?:days?|hours?|minutes?|seconds?))*)`)
-
-// usageLimitResetUnitPattern 匹配恢复等待时长片段中的每一项数值与单位
-var usageLimitResetUnitPattern = regexp.MustCompile(`(\d+)\s+(day|hour|minute|second)s?`)
+// usageLimitResetPattern 匹配套餐限额错误中 resets in 之后的小时与分钟
+var usageLimitResetPattern = regexp.MustCompile(`resets in (?:(\d+) hours?)?(?:, )?(?:(\d+) minutes?)?`)
 
 // CooldownState 表示账户或模型暂时不可调度的状态
 type CooldownState struct {
@@ -83,6 +83,11 @@ type QuotaCooldown struct {
 	RequestSize int64
 }
 
+// ShouldRefreshBenefitTier 判断该冷却来自不带周期、重试时间与限额详情的 429，应触发该账户订阅状态刷新
+func (c QuotaCooldown) ShouldRefreshBenefitTier() bool {
+	return c.Kind == ShortLimitKind && c.Escalate
+}
+
 // QuotaCooldownForError 解析上游分钟或每日额度限制
 func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	var rpcError *RPCError
@@ -97,7 +102,7 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	message := strings.ToLower(rpcError.Message)
 	global := (strings.Contains(metadata, "_global") || strings.Contains(metadata, "perprojectperuser")) &&
 		!strings.Contains(metadata, "per_model") && !strings.Contains(metadata, "permodel") && !strings.Contains(metadata, "{model}")
-	until, kind := now.Add(time.Minute), "短期限额"
+	until, kind := now.Add(time.Minute), ShortLimitKind
 	for _, evidence := range []string{rpcError.Metadata["quota_unit"], rpcError.Metadata["quota_limit"], rpcError.Metadata["quota_metric"], message} {
 		evidence = strings.ToLower(evidence)
 		if dailyQuotaEvidence(evidence) {
@@ -117,7 +122,7 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 		until = now.Add(rpcError.RetryDelay)
 	} else if reset, ok := usageLimitReset(message); ok {
 		until, kind = now.Add(reset), PlanLimitKind
-	} else if kind == "短期限额" {
+	} else if kind == ShortLimitKind {
 		escalate = true
 		if rpcError.PerUserQuota || strings.Contains(message, "reached your usage limit") {
 			kind = PlanLimitKind
@@ -168,30 +173,12 @@ func zeroQuotaLimit(message string) bool {
 // usageLimitReset 返回套餐限额错误写明的恢复等待时长
 func usageLimitReset(message string) (time.Duration, bool) {
 	match := usageLimitResetPattern.FindStringSubmatch(message)
-	if match == nil {
+	if match == nil || match[1] == "" && match[2] == "" {
 		return 0, false
 	}
-	var total time.Duration
-	for _, unit := range usageLimitResetUnitPattern.FindAllStringSubmatch(match[1], -1) {
-		value, err := strconv.Atoi(unit[1])
-		if err != nil {
-			continue
-		}
-		switch unit[2] {
-		case "day":
-			total += time.Duration(value) * 24 * time.Hour
-		case "hour":
-			total += time.Duration(value) * time.Hour
-		case "minute":
-			total += time.Duration(value) * time.Minute
-		case "second":
-			total += time.Duration(value) * time.Second
-		}
-	}
-	if total <= 0 {
-		return 0, false
-	}
-	return total, true
+	hours, _ := strconv.Atoi(match[1])
+	minutes, _ := strconv.Atoi(match[2])
+	return time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute, true
 }
 
 // planLimitCooldown 按同一范围上一次套餐限额冷却计算本次冷却；上一次仍未结束时沿用它

@@ -33,3 +33,17 @@ func TestGenerateRejectsBuildModels(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArgument for -build model, got %v", err)
 	}
 }
+
+func TestGenerateRejectsBuildAndAssistantChannels(t *testing.T) {
+	client := NewClient(ClientOptions{})
+	for _, ch := range []Channel{ChannelBuild, ChannelAssistant} {
+		lease := &AccountLease{account: &Account{ID: "test"}, channel: ch}
+		ctx := ContextWithAccountLease(context.Background(), lease)
+		_, err := client.Generate(ctx, GenerateRequest{
+			Model: "gemini-4-neon",
+		})
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for channel %q, got %v", ch, err)
+		}
+	}
+}

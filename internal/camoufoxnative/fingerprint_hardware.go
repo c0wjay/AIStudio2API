@@ -66,8 +66,8 @@ var firefoxThreads = []weighted[[]weighted[int]]{
 	{[]weighted[int]{{24, 0.5}, {32, 0.5}}, 0.0332},
 }
 
-// firefoxGPUVendors 是 Firefox 硬件报告中 Windows 可能的显卡厂商占比，Microsoft 为没有显卡驱动时的基本显示驱动
-var firefoxGPUVendors = map[string]float64{"Intel": 0.6381, "AMD": 0.1422, "NVIDIA": 0.1308, "Microsoft": 0.0122}
+// firefoxGPUVendors 是 Firefox 硬件报告中 Windows 硬件显卡厂商占比，剔除 Microsoft Basic Render Driver 软件渲染器
+var firefoxGPUVendors = map[string]float64{"Intel": 0.6381, "AMD": 0.1422, "NVIDIA": 0.1308}
 
 // windowsMediaDeviceCounts 是 BrowserForge 指纹数据（apify_fingerprint_datapoints 0.10.0）中 Windows 桌面 Chrome 与 Edge 未授权时列出的麦克风、摄像头、扬声器个数组合的占比，每类至多一个
 var windowsMediaDeviceCounts = []weighted[[3]int]{
@@ -115,11 +115,11 @@ func firefoxHardwareConcurrency() int {
 	return draw(draw(firefoxThreads))
 }
 
-// windowsWebGLByVendor 按 Firefox 硬件报告的显卡厂商占比抽取一组 Firefox 158 模糊化后的 Windows WebGL 配置，同一厂商内按官方启动器的权重
+// windowsWebGLByVendor 按 Firefox 硬件报告的显卡厂商占比抽取一组 Firefox 159 模糊化后的 Windows WebGL 配置，同一厂商内按官方启动器的权重
 func windowsWebGLByVendor() map[string]any {
-	vendor := draw([]weighted[string]{{"Intel", firefoxGPUVendors["Intel"]}, {"AMD", firefoxGPUVendors["AMD"]}, {"NVIDIA", firefoxGPUVendors["NVIDIA"]}, {"Microsoft", firefoxGPUVendors["Microsoft"]}})
+	vendor := draw([]weighted[string]{{"Intel", firefoxGPUVendors["Intel"]}, {"AMD", firefoxGPUVendors["AMD"]}, {"NVIDIA", firefoxGPUVendors["NVIDIA"]}})
 	var profiles []weighted[map[string]any]
-	for _, profile := range windowsWebGLProfiles {
+	for _, profile := range windowsWebGLProfiles() {
 		renderer, _ := profile.Config["webGl:renderer"].(string)
 		if profile.Config["webGl:vendor"] == "Google Inc. ("+vendor+")" && strings.HasSuffix(renderer, ", or similar") {
 			profiles = append(profiles, weighted[map[string]any]{profile.Config, profile.Weight})
@@ -134,12 +134,12 @@ func windowsMediaDevices() map[string]any {
 	return map[string]any{"mediaDevices:enabled": true, "mediaDevices:micros": counts[0], "mediaDevices:webcams": counts[1], "mediaDevices:speakers": counts[2]}
 }
 
-// windowsLocaleFonts 是 Windows 以该语言为显示语言时自动安装的补充字体，英文名与本地化名都列出
+// windowsLocaleFonts 是 Windows 以该语言为显示语言时自动安装的补充字体与预装东亚字体的本地化族名，英文名与本地化名都列出
 var windowsLocaleFonts = map[string][]string{
-	"zh-TW": {"DFKai-SB", "標楷體", "MingLiU", "細明體", "PMingLiU", "新細明體", "MingLiU_HKSCS", "細明體_HKSCS"},
-	"zh-CN": {"DengXian", "等线", "DengXian Light", "等线 Light", "FangSong", "仿宋", "KaiTi", "楷体", "SimHei", "黑体"},
-	"ja":    {"Meiryo", "メイリオ", "Meiryo UI", "MS Mincho", "ＭＳ 明朝", "MS PMincho", "ＭＳ Ｐ明朝", "Yu Mincho", "游明朝"},
-	"ko":    {"Batang", "바탕", "BatangChe", "바탕체", "Dotum", "돋움", "DotumChe", "돋움체", "Gulim", "굴림", "GulimChe", "굴림체", "Gungsuh", "궁서", "GungsuhChe", "궁서체"},
+	"zh-TW": {"DFKai-SB", "標楷體", "MingLiU", "細明體", "PMingLiU", "新細明體", "MingLiU_HKSCS", "細明體_HKSCS", "微軟正黑體", "微軟正黑體 Light", "細明體-ExtB", "新細明體-ExtB", "細明體_HKSCS-ExtB"},
+	"zh-CN": {"DengXian", "等线", "DengXian Light", "等线 Light", "FangSong", "仿宋", "KaiTi", "楷体", "SimHei", "黑体", "宋体", "新宋体", "微软雅黑", "微软雅黑 Light"},
+	"ja":    {"Meiryo", "メイリオ", "Meiryo UI", "MS Mincho", "ＭＳ 明朝", "MS PMincho", "ＭＳ Ｐ明朝", "Yu Mincho", "游明朝", "游ゴシック", "游ゴシック Light", "游ゴシック Medium", "ＭＳ ゴシック", "ＭＳ Ｐゴシック"},
+	"ko":    {"Batang", "바탕", "BatangChe", "바탕체", "Dotum", "돋움", "DotumChe", "돋움체", "Gulim", "굴림", "GulimChe", "굴림체", "Gungsuh", "궁서", "GungsuhChe", "궁서체", "맑은 고딕", "맑은 고딕 Semilight"},
 }
 
 // localeFonts 返回语言对应的 Windows 补充字体，繁体中文地区共用 zh-TW
