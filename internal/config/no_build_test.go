@@ -35,6 +35,11 @@ func TestBuildChannelRejected(t *testing.T) {
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "build") {
 		t.Fatalf("expected Config.Validate to reject BUILD_CHAT_MODELS=true, got %v", err)
 	}
+	cfg = Default()
+	cfg.BuildChatAccounts = "account-a"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "build") {
+		t.Fatalf("expected Config.Validate to reject non-empty BUILD_CHAT_ACCOUNTS, got %v", err)
+	}
 }
 
 func TestLoadRejectsBuildEnv(t *testing.T) {
@@ -45,6 +50,7 @@ func TestLoadRejectsBuildEnv(t *testing.T) {
 		{name: "upstream_channels", content: "UPSTREAM_CHANNELS=playground,build\n"},
 		{name: "model_channels", content: "MODEL_CHANNELS=gemini-4-neon:build\n"},
 		{name: "build_chat_models", content: "BUILD_CHAT_MODELS=true\n"},
+		{name: "build_chat_accounts", content: "BUILD_CHAT_ACCOUNTS=account-a\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()

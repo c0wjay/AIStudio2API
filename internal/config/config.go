@@ -536,6 +536,12 @@ var configChecks = []configCheck{
 		}
 		return nil
 	}},
+	{[]string{"BUILD_CHAT_ACCOUNTS"}, func(c Config) error {
+		if c.BuildChatAccounts != "" {
+			return fmt.Errorf("BUILD_CHAT_ACCOUNTS 必须留空（-build 模型已禁用）")
+		}
+		return nil
+	}},
 	{[]string{"BUILD_CHAT_PROTOCOL"}, func(c Config) error {
 		switch c.BuildChatProtocol {
 		case BuildChatProtocolAuto, BuildChatProtocolAgency, BuildChatProtocolLegacy:
@@ -591,6 +597,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.BuildChatModels {
 		return Config{}, fmt.Errorf("BUILD_CHAT_MODELS 只能为 false（-build 模型已禁用）")
+	}
+	if cfg.BuildChatAccounts != "" {
+		return Config{}, fmt.Errorf("BUILD_CHAT_ACCOUNTS 必须留空（-build 模型已禁用）")
 	}
 	defaults := defaultsFor(cfg.WAABackend).envValues()
 	for _, key := range workerDefaultKeys {

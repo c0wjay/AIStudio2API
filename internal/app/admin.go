@@ -2153,7 +2153,8 @@ func adminRequestStateUpdates(
 var version string
 
 // managedBy 是编译时写入的更新管理方，非空时在线更新由该分发方负责
-var managedBy string
+// OMFG 本地策略：恒为 managed，在线更新不能用上游发行包替换本 fork 的可执行文件（上游包含 -build 模型）
+var managedBy = "the OMFG fork"
 
 // buildVersion 返回链接时写入的版本号，没有时读取 Go 构建信息
 func buildVersion() string {
